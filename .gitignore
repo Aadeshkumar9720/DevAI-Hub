@@ -1,0 +1,44 @@
+# IDE files
+.idea/
+.vscode/
+*.iml
+
+# Java build files
+target/
+*.class
+*.log
+
+# Node.js and React
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Sensitive configuration
+application-local.properties
+application-local.yml
+application-secret.properties
+application-secret.yml
+application-secrets.properties
+application-secrets.yml
+
+# Private keys
+*.pem
+*.key
+*.p12
+*.jks
+
+# Temporary files
+documentation-test/
+*.tmp
+uploads/
+
+# OS files
+.DS_Store
+Thumbs.db
