@@ -168,6 +168,23 @@ function ProjectNavigation({ activeSection, setActiveSection }) {
             >
                 AI Project Manager
             </button>
+            <button
+                onClick={() => setActiveSection("AI Meeting Assistant")}
+                disabled={activeSection === "AI Meeting Assistant"}
+                style={{
+                    fontWeight:
+                        activeSection === "AI Meeting Assistant"
+                            ? "bold"
+                            : "normal",
+                    padding: "8px 12px",
+                    cursor:
+                        activeSection === "AI Meeting Assistant"
+                            ? "default"
+                            : "pointer"
+                }}
+            >
+                AI Meeting Assistant
+            </button>
         </nav>
     );
 }

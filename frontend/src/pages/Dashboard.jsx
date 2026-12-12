@@ -16,6 +16,7 @@ import Search from "./Search";
 import GitHub from "./GitHub";
 import AIAssistant from "./AIAssistant";
 import AIProjectManager from "./AIProjectManager";
+import AIMeetingAssistant from "./AIMeetingAssistant";
 
 function Dashboard({ onLogout }) {
     const [selectedProjectId, setSelectedProjectId] =
@@ -804,6 +805,12 @@ function Dashboard({ onLogout }) {
                                     )}
                                 {activeSection === "AI Project Manager" && (
                                     <AIProjectManager
+                                        key={selectedProjectId}
+                                        projectId={selectedProjectId}
+                                    />
+                                )}
+                                {activeSection === "AI Meeting Assistant" && (
+                                    <AIMeetingAssistant
                                         key={selectedProjectId}
                                         projectId={selectedProjectId}
                                     />
