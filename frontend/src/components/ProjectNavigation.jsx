@@ -185,6 +185,23 @@ function ProjectNavigation({ activeSection, setActiveSection }) {
             >
                 AI Meeting Assistant
             </button>
+            <button
+                onClick={() => setActiveSection("Knowledge Base")}
+                disabled={activeSection === "Knowledge Base"}
+                style={{
+                    fontWeight:
+                        activeSection === "Knowledge Base"
+                            ? "bold"
+                            : "normal",
+                    padding: "8px 12px",
+                    cursor:
+                        activeSection === "Knowledge Base"
+                            ? "default"
+                            : "pointer"
+                }}
+            >
+                Knowledge Base
+            </button>
         </nav>
     );
 }

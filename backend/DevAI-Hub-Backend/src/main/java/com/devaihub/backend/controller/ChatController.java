@@ -17,6 +17,7 @@ import jakarta.validation.Valid;
 import com.devaihub.backend.dto.CreateDirectConversationRequest;
 
 import java.util.List;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 
 @RestController
 @RequestMapping("/api/projects/{projectId}/chat")
@@ -24,13 +25,16 @@ public class ChatController {
 
     private final ChatService chatService;
     private final UserRepository userRepository;
+    private final SimpMessagingTemplate messagingTemplate;
 
     public ChatController(
             ChatService chatService,
-            UserRepository userRepository
+            UserRepository userRepository,
+            SimpMessagingTemplate messagingTemplate
     ) {
         this.chatService = chatService;
         this.userRepository = userRepository;
+        this.messagingTemplate = messagingTemplate;
     }
 
     @PostMapping("/conversations")
@@ -143,12 +147,16 @@ public class ChatController {
                         currentUser
                 );
 
-        return ResponseEntity.ok(
-                new ChatMessageResponse(
-                        message,
-                        read
-                )
+        ChatMessageResponse response =
+                new ChatMessageResponse(message, read);
+
+        // Broadcast the saved message to conversation subscribers.
+        messagingTemplate.convertAndSend(
+                "/topic/chat/" + conversationId,
+                new ChatMessageResponse(message, false)
         );
+
+        return ResponseEntity.ok(response);
     }
     @GetMapping("/conversations/{conversationId}/messages")
     public ResponseEntity<List<ChatMessageResponse>> getMessages(

@@ -42,3 +42,10 @@ uploads/
 # OS files
 .DS_Store
 Thumbs.db
+# Temporary source inspection files
+chat-debug-source.txt
+chat-backend-debug.txt
+knowledge-api-contracts.txt
+knowledge-indexing-source.txt
+knowledge-management-source.txt
+knowledge-frontend-source*.txt
