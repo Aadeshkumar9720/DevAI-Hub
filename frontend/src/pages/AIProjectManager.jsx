@@ -1,6 +1,17 @@
 
-import { useEffect, useRef, useState } from "react";
+import {
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState
+} from "react";
+
 import { apiRequest } from "../api/api";
+
+import {
+    useQueryNavigation,
+    readEnumParam
+} from "../routes/queryParams";
 
 const OPERATIONS = [
     { id: "analyze", label: "Project Analysis", icon: "📊" },
@@ -63,7 +74,15 @@ function AIProjectManager({ projectId }) {
     const [contextLoading, setContextLoading] = useState(true);
     const [contextError, setContextError] = useState("");
 
-    const [operation, setOperation] = useState("analyze");
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const operation = readEnumParam(
+        params,
+        "operation",
+        OPERATIONS.map(item => item.id),
+        "analyze"
+    );
     const [instructions, setInstructions] = useState("");
     const [taskId, setTaskId] = useState("");
     const [sprintId, setSprintId] = useState("");
@@ -120,23 +139,46 @@ function AIProjectManager({ projectId }) {
         };
     }, [projectId, refreshKey]);
 
-    useEffect(() => {
-        return () => {
-            activeRequest.current?.abort();
-        };
-    }, []);
 
-    const handleOperationChange = (nextOperation) => {
-        if (loading) return;
+    useLayoutEffect(() => {
 
-        setOperation(nextOperation);
         setInstructions("");
         setTaskId("");
         setSprintId("");
+
         setResult(null);
         setError("");
         setCopyStatus("");
         setResponseTime(null);
+        setLoading(false);
+
+        return () => {
+
+            const controller = activeRequest.current;
+
+            activeRequest.current = null;
+
+            controller?.abort();
+        };
+
+    }, [projectId, operation]);
+
+
+    const handleOperationChange = (nextOperation) => {
+
+        if (loading || activeRequest.current) return;
+
+        if (nextOperation === operation) return;
+
+        if (!OPERATIONS.some(
+            item => item.id === nextOperation
+        )) {
+            return;
+        }
+
+        updateParams({
+            operation: nextOperation
+        });
     };
 
     const handleSubmit = async (event) => {
@@ -201,13 +243,22 @@ function AIProjectManager({ projectId }) {
                 }
             );
 
-            if (!controller.signal.aborted) {
+            if (
+                activeRequest.current === controller &&
+                !controller.signal.aborted
+            ) {
                 setResult(data);
+
                 setResponseTime(
                     ((performance.now() - startedAt) / 1000).toFixed(2)
                 );
             }
         } catch (err) {
+
+            if (activeRequest.current !== controller) {
+                return;
+            }
+
             setError(
                 err.name === "AbortError"
                     ? "Request cancelled. You can submit again."

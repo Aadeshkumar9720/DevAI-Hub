@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { apiRequest } from "../api/api";
 
-function EditTask({ task }) {
+function EditTask({ task, onTaskUpdated }) {
+    const [error, setError] = useState("");
+    const [submitting, setSubmitting] = useState(false);
     const [title, setTitle] = useState(task.title);
     const [description, setDescription] = useState(task.description || "");
     const [priority, setPriority] = useState(task.priority);
@@ -11,9 +13,18 @@ function EditTask({ task }) {
     const [dueDate, setDueDate] = useState(task.dueDate || "");
     const [sprintId, setSprintId] = useState(task.sprintId || "");
     const handleSubmit = async (event) => {
+
         event.preventDefault();
 
+        if (submitting) {
+            return;
+        }
+
+        setError("");
+        setSubmitting(true);
+
         try {
+
             await apiRequest(
                 `/api/projects/${task.projectId}/tasks/${task.id}`,
                 {
@@ -29,16 +40,29 @@ function EditTask({ task }) {
                 }
             );
 
-            window.location.reload();
+            if (onTaskUpdated) {
+                onTaskUpdated();
+            } else {
+                window.location.reload();
+            }
+
         } catch (error) {
-            console.error("Update task error:", error);
+
+            setError(error.message);
+
+        } finally {
+
+            setSubmitting(false);
         }
     };
-
     return (
         <div>
             <h3>Edit Task</h3>
-
+            {error && (
+                <p style={{ color: "red" }}>
+                    {error}
+                </p>
+            )}
             <form onSubmit={handleSubmit}>
                 <div>
                     <label>Title</label>
@@ -125,8 +149,13 @@ function EditTask({ task }) {
 
                 <br />
 
-                <button type="submit">
-                    Update Task
+                <button
+                    type="submit"
+                    disabled={submitting}
+                >
+                    {submitting
+                        ? "Updating..."
+                        : "Update Task"}
                 </button>
             </form>
         </div>

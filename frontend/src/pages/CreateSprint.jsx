@@ -1,15 +1,26 @@
 import { useState } from "react";
 import { apiRequest } from "../api/api";
 
-function CreateSprint({ projectId }) {
+function CreateSprint({ projectId, onSprintCreated }) {
+    const [error, setError] = useState("");
+    const [submitting, setSubmitting] = useState(false);
     const [name, setName] = useState("");
     const [goal, setGoal] = useState("");
     const [startDate, setStartDate] = useState("");
     const [endDate, setEndDate] = useState("");
     const handleSubmit = async (event) => {
+
         event.preventDefault();
 
+        if (submitting) {
+            return;
+        }
+
+        setError("");
+        setSubmitting(true);
+
         try {
+
             await apiRequest(
                 `/api/projects/${projectId}/sprints`,
                 {
@@ -23,14 +34,29 @@ function CreateSprint({ projectId }) {
                 }
             );
 
-            window.location.reload();
+            if (onSprintCreated) {
+                onSprintCreated();
+            } else {
+                window.location.reload();
+            }
+
         } catch (error) {
-            console.error("Create sprint error:", error);
+
+            setError(error.message);
+
+        } finally {
+
+            setSubmitting(false);
         }
     };
     return (
         <div>
             <h3>Create Sprint</h3>
+            {error && (
+                <p style={{ color: "red" }}>
+                    {error}
+                </p>
+            )}
 
             <form onSubmit={handleSubmit}>
                 <div>
@@ -88,8 +114,13 @@ function CreateSprint({ projectId }) {
 
                 <br />
 
-                <button type="submit">
-                    Create Sprint
+                <button
+                    type="submit"
+                    disabled={submitting}
+                >
+                    {submitting
+                        ? "Creating..."
+                        : "Create Sprint"}
                 </button>
             </form>
         </div>

@@ -1,11 +1,33 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api/api";
+import {
+    useQueryNavigation,
+    readEnumParam,
+    readIdParam
+} from "../routes/queryParams";
 
 function GitHubIssues({ projectId }) {
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const requestedIssueNumber = readIdParam(
+        params,
+        "issue"
+    );
+
+    const stateFilter = readEnumParam(
+        params,
+        "issueState",
+        ["open", "closed", "all"],
+        "open"
+    );
+
+    const invalidIssueNumber =
+        params.has("issue") &&
+        requestedIssueNumber === null;
     const [issues, setIssues] = useState([]);
     const [selectedIssue, setSelectedIssue] = useState(null);
 
-    const [stateFilter, setStateFilter] = useState("open");
 
     const [loading, setLoading] = useState(false);
     const [detailsLoading, setDetailsLoading] = useState(false);
@@ -118,24 +140,52 @@ function GitHubIssues({ projectId }) {
         }
     }
 
-    async function loadIssueDetails(issueNumber) {
+
+    async function loadIssueDetails(
+        issueNumber,
+        signal
+    ) {
+
+        const options = signal
+            ? { signal }
+            : {};
+
         try {
+
             setDetailsLoading(true);
             setError("");
 
+            const base =
+                `/api/projects/${projectId}/github/issues/${issueNumber}`;
+
             const response = await apiRequest(
-                `/api/projects/${projectId}/github/issues/${issueNumber}`
+                base,
+                options
             );
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            if (
+                !response ||
+                Number(response.number) !==
+                Number(issueNumber)
+            ) {
+                throw new Error(
+                    "The requested issue is unavailable."
+                );
+            }
 
             setSelectedIssue(response);
 
             setUpdateForm({
-                title: response?.title || "",
-                description: response?.description || "",
-                state: response?.state || "open",
-                labels: Array.isArray(response?.labels)
+                title: response.title || "",
+                description: response.description || "",
+                state: response.state || "open",
+                labels: Array.isArray(response.labels)
                     ? response.labels
-                        .map((label) =>
+                        .map(label =>
                             typeof label === "string"
                                 ? label
                                 : label?.name
@@ -145,23 +195,62 @@ function GitHubIssues({ projectId }) {
                     : ""
             });
 
-            await Promise.all([
-                loadComments(issueNumber),
-                loadLabels(issueNumber),
-                loadAssignees(issueNumber)
+            const results = await Promise.allSettled([
+                apiRequest(`${base}/comments`, options),
+                apiRequest(`${base}/labels`, options),
+                apiRequest(`${base}/assignees`, options)
             ]);
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            const getArray = result =>
+                result.status === "fulfilled" &&
+                Array.isArray(result.value)
+                    ? result.value
+                    : [];
+
+            setComments(getArray(results[0]));
+            setLabels(getArray(results[1]));
+            setAssignees(getArray(results[2]));
+
+            if (
+                results.some(
+                    result => result.status === "rejected"
+                )
+            ) {
+                setError(
+                    "Some issue information could not be loaded."
+                );
+            }
+
         } catch (err) {
-            console.error(err);
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            setSelectedIssue(null);
+            setComments([]);
+            setLabels([]);
+            setAssignees([]);
+
             setError(
                 getErrorMessage(
                     err,
-                    "Failed to load issue details."
+                    "Failed to load GitHub issue details."
                 )
             );
+
         } finally {
-            setDetailsLoading(false);
+
+            if (!signal?.aborted) {
+                setDetailsLoading(false);
+            }
         }
     }
+
 
     async function createIssue(event) {
         event.preventDefault();
@@ -200,7 +289,10 @@ function GitHubIssues({ projectId }) {
             await loadIssues();
 
             if (response?.number) {
-                await loadIssueDetails(response.number);
+
+                updateParams({
+                    issue: response.number
+                });
             }
         } catch (err) {
             console.error(err);
@@ -849,6 +941,48 @@ function GitHubIssues({ projectId }) {
         loadMilestones();
     }, [projectId, stateFilter, milestoneState]);
 
+    useEffect(() => {
+
+        const controller = new AbortController();
+
+        setSelectedIssue(null);
+        setComments([]);
+        setLabels([]);
+        setAssignees([]);
+
+        setShowEditForm(false);
+        setCommentBody("");
+        setEditingCommentId(null);
+        setEditingCommentBody("");
+        setLabelInput("");
+        setAssigneeInput("");
+
+        setDetailsLoading(false);
+        setError("");
+
+        if (invalidIssueNumber) {
+
+            setError("Invalid GitHub issue number.");
+
+        } else if (requestedIssueNumber !== null) {
+
+            loadIssueDetails(
+                requestedIssueNumber,
+                controller.signal
+            );
+        }
+
+        return () => {
+            controller.abort();
+        };
+
+    }, [
+        projectId,
+        requestedIssueNumber,
+        invalidIssueNumber
+    ]);
+
+
     // =========================================================
     // RENDER
     // =========================================================
@@ -1003,8 +1137,12 @@ function GitHubIssues({ projectId }) {
 
                 <select
                     value={stateFilter}
+                    disabled={actionLoading}
                     onChange={(event) =>
-                        setStateFilter(event.target.value)
+                        updateParams({
+                            issueState: event.target.value,
+                            issue: null
+                        })
                     }
                 >
                     <option value="open">
@@ -1036,10 +1174,11 @@ function GitHubIssues({ projectId }) {
                             key={issue.number}
                             type="button"
                             onClick={() =>
-                                loadIssueDetails(
-                                    issue.number
-                                )
+                                updateParams({
+                                    issue: issue.number
+                                })
                             }
+                            disabled={actionLoading}
                             style={{
                                 textAlign: "left",
                                 padding: "14px",
@@ -1068,8 +1207,31 @@ function GitHubIssues({ projectId }) {
                     ))}
                 </div>
             )}
+            {requestedIssueNumber !== null && (
 
-            {selectedIssue && (
+                <div style={{ marginTop: "16px" }}>
+
+                    <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() =>
+                            updateParams({
+                                issue: null
+                            })
+                        }
+                    >
+                        Close Issue Details
+                    </button>
+
+                    {detailsLoading && !selectedIssue && (
+                        <p>Loading issue details...</p>
+                    )}
+
+                </div>
+            )}
+            {selectedIssue &&
+                Number(selectedIssue.number) === requestedIssueNumber &&
+                !invalidIssueNumber && (
                 <div
                     style={{
                         marginTop: "24px",

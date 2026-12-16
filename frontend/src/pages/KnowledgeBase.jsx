@@ -1,6 +1,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/api";
+import {
+    useQueryNavigation,
+    readEnumParam,
+    readIdParam
+} from "../routes/queryParams";
 
 const styles = {
     container: {
@@ -117,9 +122,18 @@ function SourceCard({ source }) {
 }
 
 function KnowledgeBase({ projectId }) {
+
     const base = `/api/projects/${projectId}/knowledge`;
 
-    const [tab, setTab] = useState("documents");
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const tab = readEnumParam(
+        params,
+        "tab",
+        ["documents", "search", "ask"],
+        "documents"
+    );
     const [documents, setDocuments] = useState([]);
     const [role, setRole] = useState("");
     const [ready, setReady] = useState(false);
@@ -131,11 +145,61 @@ function KnowledgeBase({ projectId }) {
     const [file, setFile] = useState(null);
     const fileInput = useRef(null);
 
-    const [filter, setFilter] = useState("ALL");
+    const filter = readEnumParam(
+        params,
+        "status",
+        [
+            "ALL",
+            "PENDING",
+            "PROCESSING",
+            "INDEXED",
+            "FAILED"
+        ],
+        "ALL"
+    );
     const [fileSearch, setFileSearch] = useState("");
 
+
     const [chunkPage, setChunkPage] = useState(null);
-    const [chunkSize, setChunkSize] = useState(10);
+
+    const [chunkLoading, setChunkLoading] = useState(false);
+    const [chunkError, setChunkError] = useState("");
+    const [chunkReloadKey, setChunkReloadKey] = useState(0);
+
+    const requestedDocumentId = readIdParam(
+        params,
+        "documentId"
+    );
+
+    const invalidDocumentId =
+        params.has("documentId") &&
+        requestedDocumentId === null;
+
+    const pageValues = params.getAll("chunkPage");
+
+    const rawChunkPage =
+        pageValues.length === 1
+            ? pageValues[0]
+            : "0";
+
+    const parsedChunkPage = Number(rawChunkPage);
+
+    const requestedChunkPage =
+        /^(0|[1-9]\d*)$/.test(rawChunkPage) &&
+        Number.isSafeInteger(parsedChunkPage) &&
+        parsedChunkPage <= 2147483647
+            ? parsedChunkPage
+            : 0;
+
+    const chunkSize = Number(
+        readEnumParam(
+            params,
+            "chunkSize",
+            ["5", "10", "20", "50", "100"],
+            "10"
+        )
+    );
+
 
     const [query, setQuery] = useState("");
     const [searchTopK, setSearchTopK] = useState(5);
@@ -402,18 +466,159 @@ function KnowledgeBase({ projectId }) {
         });
     };
 
-    const loadChunks = (documentId, page = 0, size = chunkSize) => {
-        run("Loading document chunks", async signal => {
-            setChunkPage(null);
+    const loadChunks = (
+        documentId,
+        page = 0,
+        size = chunkSize
+    ) => {
 
-            const data = await apiRequest(
-                `${base}/documents/${documentId}/chunks?page=${page}&size=${size}`,
-                { signal }
-            );
+        if (busy) return;
 
-            if (mounted.current) setChunkPage(data);
+        if (
+            Number(documentId) === requestedDocumentId &&
+            page === requestedChunkPage &&
+            size === chunkSize
+        ) {
+            setChunkReloadKey(key => key + 1);
+            return;
+        }
+
+        updateParams({
+            documentId,
+            chunkPage: page,
+            chunkSize: size
         });
     };
+
+    useEffect(() => {
+
+        const controller = new AbortController();
+
+        setChunkPage(null);
+        setChunkError("");
+        setChunkLoading(false);
+
+        if (!ready || busy || tab !== "documents") {
+            return () => controller.abort();
+        }
+
+        if (invalidDocumentId) {
+
+            setChunkError("Invalid document ID.");
+
+            return () => controller.abort();
+        }
+
+        if (requestedDocumentId === null) {
+            return () => controller.abort();
+        }
+
+        const selectedDocument = documents.find(
+            document =>
+                Number(document.id) === requestedDocumentId
+        );
+
+        if (!selectedDocument) {
+
+            setChunkError(
+                "The requested document is unavailable in this project."
+            );
+
+            return () => controller.abort();
+        }
+
+        if (selectedDocument.indexingStatus !== "INDEXED") {
+
+            setChunkError(
+                "The requested document is not indexed."
+            );
+
+            return () => controller.abort();
+        }
+
+        const restoreChunks = async () => {
+
+            try {
+
+                setChunkLoading(true);
+
+                const data = await apiRequest(
+                    `${base}/documents/${requestedDocumentId}/chunks?page=${requestedChunkPage}&size=${chunkSize}`,
+                    {
+                        signal: controller.signal
+                    }
+                );
+
+                if (
+                    controller.signal.aborted ||
+                    !mounted.current
+                ) {
+                    return;
+                }
+
+                if (
+                    !data ||
+                    Number(data.documentId) !== requestedDocumentId ||
+                    Number(data.page) !== requestedChunkPage ||
+                    !Array.isArray(data.chunks)
+                ) {
+                    throw new Error(
+                        "Invalid document chunk response."
+                    );
+                }
+
+                if (
+                    Number(data.totalPages) > 0 &&
+                    requestedChunkPage >= Number(data.totalPages)
+                ) {
+                    throw new Error(
+                        "The requested chunk page is unavailable."
+                    );
+                }
+
+                setChunkPage(data);
+
+            } catch (err) {
+
+                if (
+                    !controller.signal.aborted &&
+                    mounted.current
+                ) {
+                    setChunkError(
+                        err?.message ||
+                        "Failed to load document chunks."
+                    );
+                }
+
+            } finally {
+
+                if (
+                    !controller.signal.aborted &&
+                    mounted.current
+                ) {
+                    setChunkLoading(false);
+                }
+            }
+        };
+
+        restoreChunks();
+
+        return () => {
+            controller.abort();
+        };
+
+    }, [
+        base,
+        ready,
+        busy,
+        tab,
+        documents,
+        requestedDocumentId,
+        invalidDocumentId,
+        requestedChunkPage,
+        chunkSize,
+        chunkReloadKey
+    ]);
 
     const handleSearch = event => {
         event.preventDefault();
@@ -623,7 +828,9 @@ function KnowledgeBase({ projectId }) {
                                 key={id}
                                 disabled={!!busy || tab === id}
                                 onClick={() => {
-                                    setTab(id);
+                                    updateParams({
+                                        tab: id
+                                    });
                                     clearMessages();
                                 }}
                             >
@@ -631,7 +838,6 @@ function KnowledgeBase({ projectId }) {
                             </button>
                         ))}
                     </nav>
-
                     {tab === "documents" && (
                         <>
                             <section style={styles.card}>
@@ -685,7 +891,9 @@ function KnowledgeBase({ projectId }) {
                                     style={styles.input}
                                     value={filter}
                                     onChange={event =>
-                                        setFilter(event.target.value)
+                                        updateParams({
+                                            status: event.target.value
+                                        })
                                     }
                                 >
                                     {[
@@ -815,7 +1023,58 @@ function KnowledgeBase({ projectId }) {
                                 ))}
                             </section>
 
-                            {chunkPage && (
+                            {params.has("documentId") && (
+
+                                <section style={styles.card}>
+
+                                    <div style={styles.actions}>
+
+                                        <button
+                                            disabled={!!busy}
+                                            onClick={() =>
+                                                updateParams({
+                                                    documentId: null,
+                                                    chunkPage: null,
+                                                    chunkSize: null
+                                                })
+                                            }
+                                        >
+                                            Close Chunk Explorer
+                                        </button>
+
+                                        {requestedDocumentId !== null && (
+                                            <button
+                                                disabled={!!busy || chunkLoading}
+                                                onClick={() =>
+                                                    setChunkReloadKey(key => key + 1)
+                                                }
+                                            >
+                                                Refresh Chunks
+                                            </button>
+                                        )}
+
+                                    </div>
+
+                                    {chunkLoading && (
+                                        <p>Loading document chunks...</p>
+                                    )}
+
+                                    {chunkError && (
+                                        <p style={{ color: "#b91c1c" }}>
+                                            {chunkError}
+                                        </p>
+                                    )}
+
+                                </section>
+                            )}
+
+                            {chunkPage &&
+                                !busy &&
+                                !chunkLoading &&
+                                !chunkError &&
+                                Number(chunkPage.documentId) === requestedDocumentId &&
+                                Number(chunkPage.page) === requestedChunkPage &&
+                                (
                                 <section style={styles.card}>
                                     <h2>Chunk Explorer</h2>
                                     <h3>{chunkPage.fileName}</h3>
@@ -828,7 +1087,11 @@ function KnowledgeBase({ projectId }) {
 
                                     <div style={styles.actions}>
                                         <button
-                                            disabled={!!busy || chunkPage.page === 0}
+                                            disabled={
+                                                !!busy ||
+                                                chunkLoading ||
+                                                chunkPage.page === 0
+                                            }
                                             onClick={() =>
                                                 loadChunks(
                                                     chunkPage.documentId,
@@ -840,7 +1103,11 @@ function KnowledgeBase({ projectId }) {
                                         </button>
 
                                         <button
-                                            disabled={!!busy || !chunkPage.hasNext}
+                                            disabled={
+                                                !!busy ||
+                                                chunkLoading ||
+                                                !chunkPage.hasNext
+                                            }
                                             onClick={() =>
                                                 loadChunks(
                                                     chunkPage.documentId,
@@ -850,15 +1117,16 @@ function KnowledgeBase({ projectId }) {
                                         >
                                             Next
                                         </button>
-
                                         <select
                                             value={chunkSize}
-                                            disabled={!!busy}
+                                            disabled={!!busy || chunkLoading}
                                             onChange={event => {
                                                 const size = Number(event.target.value);
-                                                setChunkSize(size);
+
                                                 loadChunks(
-                                                    chunkPage.documentId, 0, size
+                                                    chunkPage.documentId,
+                                                    0,
+                                                    size
                                                 );
                                             }}
                                         >
@@ -869,12 +1137,7 @@ function KnowledgeBase({ projectId }) {
                                             ))}
                                         </select>
 
-                                        <button
-                                            disabled={!!busy}
-                                            onClick={() => setChunkPage(null)}
-                                        >
-                                            Close
-                                        </button>
+
                                     </div>
 
                                     {chunkPage.chunks?.map(chunk => (

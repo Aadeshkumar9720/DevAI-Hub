@@ -1,11 +1,44 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/api";
+import {
+    useQueryNavigation,
+    readEnumParam,
+    readIdParam
+} from "../routes/queryParams";
 
 function AIAssistant() {
-    const [mode, setMode] = useState("chat");
+
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const mode = readEnumParam(
+        params,
+        "mode",
+        [
+            "chat",
+            "code",
+            "debug",
+            "explain",
+            "review",
+            "modify",
+            "patch",
+            "docs"
+        ],
+        "chat"
+    );
     const [message, setMessage] = useState("");
     const [code, setCode] = useState("");
-    const [reviewInputType, setReviewInputType] = useState("code");
+    const reviewInputType = readEnumParam(
+        params,
+        "reviewType",
+        [
+            "code",
+            "file",
+            "multiple",
+            "archive"
+        ],
+        "code"
+    );
     const [reviewFiles, setReviewFiles] = useState([]);
     const [reviewResult, setReviewResult] = useState(null);
     const [copiedReviewFinding, setCopiedReviewFinding] =
@@ -20,14 +53,66 @@ function AIAssistant() {
         useState("ALL");
     const [modificationInstructions, setModificationInstructions] = useState("");
     const [errorDetails, setErrorDetails] = useState("");
-    const [language, setLanguage] = useState("Java");
-    const [explanationLevel, setExplanationLevel] =
-        useState("Beginner");
+    const language = readEnumParam(
+        params,
+        "language",
+        [
+            "Java",
+            "Python",
+            "JavaScript",
+            "TypeScript",
+            "C",
+            "C++",
+            "SQL",
+            "HTML",
+            "CSS"
+        ],
+        "Java"
+    );
+    const explanationLevel = readEnumParam(
+        params,
+        "level",
+        [
+            "Beginner",
+            "Intermediate",
+            "Advanced"
+        ],
+        "Beginner"
+    );
     const [messages, setMessages] = useState([]);
     const [projects, setProjects] = useState([]);
     const [projectsLoading, setProjectsLoading] = useState(true);
     const [projectsError, setProjectsError] = useState("");
-    const [selectedProjectId, setSelectedProjectId] = useState("");
+
+    const requestedProjectId = readIdParam(
+        params,
+        "projectId"
+    );
+
+    const invalidProjectId =
+        params.has("projectId") &&
+        requestedProjectId === null;
+
+    const selectedProjectId =
+        !projectsLoading &&
+        !projectsError &&
+        requestedProjectId !== null &&
+        projects.some(
+            project =>
+                Number(project.id) === requestedProjectId
+        )
+            ? String(requestedProjectId)
+            : "";
+
+    const projectContextUnavailable =
+        params.has("projectId") &&
+        (
+            invalidProjectId ||
+            projectsLoading ||
+            !!projectsError ||
+            selectedProjectId === ""
+        );
+
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [copiedMessage, setCopiedMessage] = useState(null);
@@ -37,6 +122,42 @@ function AIAssistant() {
 
     // Load only projects the authenticated user can access. The backend
     // validates project membership again when projectId is sent to the AI API.
+    useEffect(() => {
+        setReviewFiles([]);
+    }, [reviewInputType]);
+
+    useEffect(() => {
+
+        activeRequestController.current?.abort();
+        activeRequestController.current = null;
+
+        requestInProgress.current = false;
+        lastFailedRequest.current = null;
+
+        setLoading(false);
+        setReviewResult(null);
+        setReviewFiles([]);
+        setMessages([]);
+        setError("");
+        setCopiedMessage(null);
+
+        setMessage("");
+        setCode("");
+        setErrorDetails("");
+        setModificationInstructions("");
+
+        setCopiedReviewFinding(null);
+        setReviewCopyError("");
+        setReviewSeverityFilter("ALL");
+        setReviewCategoryFilter("ALL");
+
+    }, [
+        requestedProjectId,
+        invalidProjectId,
+        selectedProjectId
+    ]);
+
+
     useEffect(() => {
         let cancelled = false;
 
@@ -146,7 +267,16 @@ function AIAssistant() {
     };
 
     const handleCodeReview = async () => {
+
         if (requestInProgress.current || loading) return;
+
+        if (projectContextUnavailable) {
+            setError(
+                "Select an accessible project or clear the invalid project context."
+            );
+            return;
+        }
+
         lastFailedRequest.current = null;
         const problem = reviewInputType === "code"
             ? (!code.trim() ? "Please paste source code to review." : code.length > 100000 ? "Source code cannot exceed 100,000 characters." : "")
@@ -177,6 +307,13 @@ function AIAssistant() {
                     timeoutMs: reviewInputType === "file" ? 180000 : 900000, body: formData
                 });
             }
+            if (
+                activeRequestController.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
+
             setReviewResult(data);
             setCopiedReviewFinding(null);
             setReviewCopyError("");
@@ -189,17 +326,27 @@ function AIAssistant() {
             if (reviewInputType === "code") setCode("");
             setReviewFiles([]);
         } catch (reviewError) {
+            if (activeRequestController.current !== controller) {
+                return;
+            }
             setError(reviewError?.name === "AbortError" ? "Code review cancelled. Submit again to retry." : reviewError?.message || "Code review failed. Submit again to retry.");
         } finally {
-            if (activeRequestController.current === controller) activeRequestController.current = null;
-            requestInProgress.current = false;
-            setLoading(false);
+            if (activeRequestController.current === controller) {
+                activeRequestController.current = null;
+                requestInProgress.current = false;
+                setLoading(false);
+            }
         }
     };
 
     const handleSubmit = async (event) => {
         event.preventDefault();
-
+        if (projectContextUnavailable) {
+            setError(
+                "Select an accessible project or clear the invalid project context."
+            );
+            return;
+        }
         if (requestInProgress.current || loading) {
             return;
         }
@@ -584,7 +731,12 @@ Please:
                     projectId: selectedProjectId ? Number(selectedProjectId) : null,
                 }),
             });
-
+            if (
+                activeRequestController.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
             const responseTimeMs = Math.max(
                 0,
                 Math.round(performance.now() - requestStartedAt)
@@ -601,6 +753,11 @@ Please:
             ]);
             lastFailedRequest.current = null;
         } catch (error) {
+
+            if (activeRequestController.current !== controller) {
+                return;
+            }
+
             const rawError = String(error?.message || "");
             const normalizedError = rawError.toLowerCase();
 
@@ -638,11 +795,12 @@ Please:
         } finally {
             if (activeRequestController.current === controller) {
                 activeRequestController.current = null;
+                requestInProgress.current = false;
+                setLoading(false);
             }
-            requestInProgress.current = false;
-            setLoading(false);
         }
     };
+
 
     const handleRetry = async () => {
         const failedRequest = lastFailedRequest.current;
@@ -651,7 +809,35 @@ Please:
             return;
         }
 
+        if (projectContextUnavailable) {
+            setError(
+                "Select an accessible project or clear the invalid project context."
+            );
+            return;
+        }
+
+        const currentProjectId = selectedProjectId
+            ? Number(selectedProjectId)
+            : null;
+
+        const failedProjectId =
+            failedRequest.projectId ?? null;
+
+        if (
+            failedProjectId !== currentProjectId ||
+            failedRequest.mode !== mode
+        ) {
+            lastFailedRequest.current = null;
+
+            setError(
+                "The AI mode or project context has changed. Submit a new request."
+            );
+
+            return;
+        }
+
         requestInProgress.current = true;
+
         setLoading(true);
         setError("");
 
@@ -668,7 +854,12 @@ Please:
                     projectId: failedRequest.projectId ?? null,
                 }),
             });
-
+            if (
+                activeRequestController.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
             const responseTimeMs = Math.max(
                 0,
                 Math.round(performance.now() - requestStartedAt)
@@ -686,6 +877,10 @@ Please:
 
             lastFailedRequest.current = null;
         } catch (retryError) {
+            if (activeRequestController.current !== controller) {
+                return;
+            }
+
             const rawError = String(retryError?.message || "");
             const normalizedError = rawError.toLowerCase();
 
@@ -723,9 +918,9 @@ Please:
         } finally {
             if (activeRequestController.current === controller) {
                 activeRequestController.current = null;
+                requestInProgress.current = false;
+                setLoading(false);
             }
-            requestInProgress.current = false;
-            setLoading(false);
         }
     };
 
@@ -1151,7 +1346,9 @@ Please:
         }
 
         // Do not mix messages or retry requests from different project contexts.
-        setSelectedProjectId(nextProjectId);
+        updateParams({
+            projectId: nextProjectId || null
+        });
         setReviewResult(null);
         setReviewFiles([]);
         setMessages([]);
@@ -1162,7 +1359,9 @@ Please:
 
     const handleModeChange = (newMode) => {
         if (requestInProgress.current || loading) return;
-        setMode(newMode);
+        updateParams({
+            mode: newMode
+        });
         setError("");
     };
     const reviewFindings = Array.isArray(reviewResult?.findings)
@@ -1464,6 +1663,44 @@ Please:
                         </option>
                     ))}
                 </select>
+
+                {params.has("projectId") && (
+                    <div style={{ marginTop: "8px" }}>
+
+                        {invalidProjectId ? (
+                            <p style={{ color: "#b91c1c" }}>
+                                Invalid project ID.
+                            </p>
+                        ) : projectsLoading ? (
+                            <p>Restoring project context...</p>
+                        ) : projectsError ? (
+                            <p style={{ color: "#b91c1c" }}>
+                                Project context could not be verified.
+                            </p>
+                        ) : !selectedProjectId ? (
+                            <p style={{ color: "#b91c1c" }}>
+                                The requested project is unavailable
+                                or you do not have access to it.
+                            </p>
+                        ) : null}
+
+                        {projectContextUnavailable && (
+                            <button
+                                type="button"
+                                disabled={loading}
+                                onClick={() =>
+                                    updateParams({
+                                        projectId: null
+                                    })
+                                }
+                            >
+                                Clear Project Context
+                            </button>
+                        )}
+
+                    </div>
+                )}
+
                 <p style={{ margin: "8px 0 0", fontSize: "13px", color: "#555" }}>
                     {projectsLoading
                         ? "Loading your accessible projects..."
@@ -2283,7 +2520,13 @@ Please:
                         <div style={{ marginBottom: "16px" }}>
                             <label htmlFor="review-input-type">Review input method</label>
                             <select id="review-input-type" value={reviewInputType} disabled={loading}
-                                    onChange={event => { setReviewInputType(event.target.value); setReviewFiles([]); setError(""); }}
+                                    onChange={event => {
+                                        updateParams({
+                                            reviewType: event.target.value
+                                        });
+                                        setReviewFiles([]);
+                                        setError("");
+                                    }}
                                     style={{ display: "block", padding: "10px", marginTop: "6px" }}>
                                 <option value="code">Paste Code</option>
                                 <option value="file">Upload Single File</option>
@@ -2292,7 +2535,9 @@ Please:
                             </select>
                             {reviewInputType !== "code" && (
                                 <div style={{ marginTop: "12px" }}>
-                                    <input type="file" aria-label="Select review files" disabled={loading}
+                                    <input
+                                        key={reviewInputType}
+                                        type="file" aria-label="Select review files" disabled={loading}
                                            multiple={reviewInputType === "multiple"}
                                            accept={reviewInputType === "archive" ? ".zip" : REVIEW_EXTENSIONS.map(ext => `.${ext}`).join(",")}
                                            onChange={handleReviewFileSelection} />
@@ -2322,8 +2567,10 @@ Please:
                         <select
                             id="language"
                             value={language}
-                            onChange={(event) =>
-                                setLanguage(event.target.value)
+                            onChange={event =>
+                                updateParams({
+                                    language: event.target.value
+                                })
                             }
                             disabled={loading}
                             style={{
@@ -2356,10 +2603,10 @@ Please:
                                 <select
                                     id="explanationLevel"
                                     value={explanationLevel}
-                                    onChange={(event) =>
-                                        setExplanationLevel(
-                                            event.target.value
-                                        )
+                                    onChange={event =>
+                                        updateParams({
+                                            level: event.target.value
+                                        })
                                     }
                                     disabled={loading}
                                     style={{

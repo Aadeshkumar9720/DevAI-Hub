@@ -1,11 +1,32 @@
 import { useEffect, useMemo, useState } from "react";
 import { apiRequest } from "../api/api";
+import {
+    useQueryNavigation,
+    readEnumParam,
+    readIdParam
+} from "../routes/queryParams";
 
 function GitHubPullRequests({ projectId }) {
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const requestedPullNumber = readIdParam(
+        params,
+        "pr"
+    );
+
+    const state = readEnumParam(
+        params,
+        "prState",
+        ["open", "closed", "all"],
+        "open"
+    );
+
+    const invalidPullNumber =
+        params.has("pr") &&
+        requestedPullNumber === null;
     const [pullRequests, setPullRequests] = useState([]);
     const [selectedPull, setSelectedPull] = useState(null);
-
-    const [state, setState] = useState("open");
     const [loading, setLoading] = useState(false);
     const [detailsLoading, setDetailsLoading] = useState(false);
     const [error, setError] = useState("");
@@ -74,6 +95,73 @@ function GitHubPullRequests({ projectId }) {
         }
     }, [projectId, state]);
 
+
+    useEffect(() => {
+
+        const controller = new AbortController();
+
+        setSelectedPull(null);
+        setFiles([]);
+        setReviews([]);
+
+        setShowUpdateForm(false);
+        setShowMergeForm(false);
+        setShowReviewForm(false);
+
+        setReviewComments([]);
+
+        setReviewForm({
+            commitId: "",
+            body: "",
+            event: "COMMENT"
+        });
+
+        setMergeForm({
+            mergeMethod: "merge",
+            commitTitle: "",
+            commitMessage: ""
+        });
+
+        setInlineComment({
+            path: "",
+            body: "",
+            position: "",
+            line: "",
+            side: "RIGHT",
+            startLine: "",
+            startSide: "RIGHT"
+        });
+
+        setDetailsLoading(false);
+        setFilesLoading(false);
+        setReviewsLoading(false);
+        setError("");
+
+        if (invalidPullNumber) {
+
+            setError("Invalid GitHub pull request number.");
+
+        } else if (
+            projectId &&
+            requestedPullNumber !== null
+        ) {
+
+            loadPullRequestDetails(
+                requestedPullNumber,
+                controller.signal
+            );
+        }
+
+        return () => {
+            controller.abort();
+        };
+
+    }, [
+        projectId,
+        requestedPullNumber,
+        invalidPullNumber
+    ]);
+
     async function loadPullRequests() {
         try {
             setLoading(true);
@@ -95,43 +183,111 @@ function GitHubPullRequests({ projectId }) {
         }
     }
 
-    async function loadPullRequestDetails(pullNumber) {
+
+    async function loadPullRequestDetails(
+        pullNumber,
+        signal
+    ) {
+
+        const options = signal
+            ? { signal }
+            : {};
+
         try {
+
             setDetailsLoading(true);
             setError("");
 
+            const base =
+                `/api/projects/${projectId}/github/pulls/${pullNumber}`;
+
             const response = await apiRequest(
-                `/api/projects/${projectId}/github/pulls/${pullNumber}`
+                base,
+                options
             );
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            if (
+                !response ||
+                Number(response.number) !== Number(pullNumber)
+            ) {
+                throw new Error(
+                    "The requested pull request is unavailable."
+                );
+            }
 
             setSelectedPull(response);
 
             setUpdateForm({
-                title: response?.title || "",
-                description: response?.description || "",
-                baseBranch: response?.baseBranch || "",
-                state: response?.state || "open",
-                draft: Boolean(response?.draft)
+                title: response.title || "",
+                description: response.description || "",
+                baseBranch: response.baseBranch || "",
+                state: response.state || "open",
+                draft: Boolean(response.draft)
             });
 
             setReviewForm({
-                commitId: response?.headSha || "",
+                commitId: response.headSha || "",
                 body: "",
                 event: "COMMENT"
             });
 
-            await Promise.all([
-                loadPullRequestFiles(pullNumber),
-                loadPullRequestReviews(pullNumber)
+            setFilesLoading(true);
+            setReviewsLoading(true);
+
+            const results = await Promise.allSettled([
+                apiRequest(`${base}/files`, options),
+                apiRequest(`${base}/reviews`, options)
             ]);
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            const getArray = result =>
+                result.status === "fulfilled" &&
+                Array.isArray(result.value)
+                    ? result.value
+                    : [];
+
+            setFiles(getArray(results[0]));
+            setReviews(getArray(results[1]));
+
+            if (
+                results.some(
+                    result => result.status === "rejected"
+                )
+            ) {
+                setError(
+                    "Some pull request information could not be loaded."
+                );
+            }
+
         } catch (err) {
-            console.error(err);
+
+            if (signal?.aborted) {
+                return;
+            }
+
+            setSelectedPull(null);
+            setFiles([]);
+            setReviews([]);
+
             setError(
                 err?.message ||
                 "Failed to load pull request details."
             );
+
         } finally {
-            setDetailsLoading(false);
+
+            if (!signal?.aborted) {
+                setDetailsLoading(false);
+                setFilesLoading(false);
+                setReviewsLoading(false);
+            }
         }
     }
 
@@ -197,14 +353,13 @@ function GitHubPullRequests({ projectId }) {
             setActionLoading(true);
             setError("");
 
-            await apiRequest(
+            const response = await apiRequest(
                 `/api/projects/${projectId}/github/pulls`,
                 {
                     method: "POST",
                     body: JSON.stringify(createForm)
                 }
             );
-
             setCreateForm({
                 title: "",
                 description: "",
@@ -217,6 +372,11 @@ function GitHubPullRequests({ projectId }) {
             setShowCreateForm(false);
 
             await loadPullRequests();
+            if (response?.number) {
+                updateParams({
+                    pr: response.number
+                });
+            }
         } catch (err) {
             console.error(err);
             setError(
@@ -430,12 +590,14 @@ function GitHubPullRequests({ projectId }) {
     }
 
     function closeDetails() {
-        setSelectedPull(null);
-        setFiles([]);
-        setReviews([]);
-        setShowUpdateForm(false);
-        setShowMergeForm(false);
-        setShowReviewForm(false);
+
+        if (actionLoading) {
+            return;
+        }
+
+        updateParams({
+            pr: null
+        });
     }
 
     function formatDate(value) {
@@ -524,7 +686,13 @@ function GitHubPullRequests({ projectId }) {
                     <button
                         key={option}
                         type="button"
-                        onClick={() => setState(option)}
+                        onClick={() =>
+                            updateParams({
+                                prState: option,
+                                pr: null
+                            })
+                        }
+                        disabled={actionLoading}loadPullRequestDetails
                         style={{
                             fontWeight:
                                 state === option
@@ -576,10 +744,11 @@ function GitHubPullRequests({ projectId }) {
                                 cursor: "pointer"
                             }}
                             onClick={() =>
-                                loadPullRequestDetails(
-                                    pull.number
-                                )
+                                updateParams({
+                                    pr: pull.number
+                                })
                             }
+                            disabled={actionLoading}
                         >
                             <div
                                 style={{
@@ -791,8 +960,14 @@ function GitHubPullRequests({ projectId }) {
                     </form>
                 </div>
             )}
-
-            {selectedPull && (
+            {requestedPullNumber !== null &&
+                detailsLoading &&
+                !selectedPull && (
+                    <p>Loading pull request details...</p>
+                )}
+            {selectedPull &&
+                Number(selectedPull.number) === requestedPullNumber &&
+                !invalidPullNumber && (
                 <div
                     style={{
                         marginTop: "28px",
@@ -982,6 +1157,7 @@ function GitHubPullRequests({ projectId }) {
                                 <button
                                     type="button"
                                     onClick={closeDetails}
+                                    disabled={actionLoading}
                                 >
                                     Close Details
                                 </button>

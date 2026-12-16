@@ -1,6 +1,14 @@
-
-import { useEffect, useRef, useState } from "react";
+import {
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState
+} from "react";
 import { apiRequest } from "../api/api";
+import {
+    useQueryNavigation,
+    readIdParam
+} from "../routes/queryParams";
 
 const MAX_TRANSCRIPT = 30000;
 const MAX_INSTRUCTIONS = 3000;
@@ -215,7 +223,19 @@ function buildReportText(report) {
 
 function AIMeetingAssistant({ projectId }) {
     const [meetings, setMeetings] = useState([]);
-    const [meetingId, setMeetingId] = useState("");
+
+    const { params, updateParams } =
+        useQueryNavigation();
+
+    const requestedMeetingId =
+        readIdParam(params, "meetingId");
+
+    const invalidMeetingId =
+        params.has("meetingId") &&
+        requestedMeetingId === null;
+
+    const [meetingsError, setMeetingsError] =
+        useState("");
 
     const [transcript, setTranscript] = useState("");
     const [savedTranscript, setSavedTranscript] = useState("");
@@ -244,35 +264,102 @@ function AIMeetingAssistant({ projectId }) {
     const hasUnsavedChanges =
         transcript !== savedTranscript;
 
-    const selectedMeeting = meetings.find(
-        meeting => String(meeting.id) === meetingId
-    );
+    useEffect(() => {
 
+        if (!hasUnsavedChanges) return;
+
+        const handleBeforeUnload = (event) => {
+
+            event.preventDefault();
+
+            event.returnValue = "";
+        };
+
+        window.addEventListener(
+            "beforeunload",
+            handleBeforeUnload
+        );
+
+        return () => {
+
+            window.removeEventListener(
+                "beforeunload",
+                handleBeforeUnload
+            );
+        };
+
+    }, [hasUnsavedChanges]);
+
+
+    const selectedMeeting =
+        !loadingMeetings &&
+        !meetingsError &&
+        requestedMeetingId !== null
+
+            ? meetings.find(
+                meeting =>
+                    Number(meeting.id) === requestedMeetingId
+            )
+
+            : undefined;
+
+    const meetingId = selectedMeeting
+        ? String(selectedMeeting.id)
+        : "";
+    const meetingContextUnavailable =
+        params.has("meetingId") &&
+        (
+            invalidMeetingId ||
+            loadingMeetings ||
+            !!meetingsError ||
+            !selectedMeeting
+        );
     const baseEndpoint =
         `/api/projects/${projectId}/meetings/${meetingId}/ai`;
 
     // Load meetings belonging to the selected project.
+
     useEffect(() => {
+
         const controller = new AbortController();
 
         const loadMeetings = async () => {
+
             setLoadingMeetings(true);
-            setError("");
+            setMeetingsError("");
+            setMeetings([]);
 
             try {
+
                 const data = await apiRequest(
                     `/api/projects/${projectId}/meetings`,
                     { signal: controller.signal }
                 );
 
-                if (!controller.signal.aborted) {
-                    setMeetings(Array.isArray(data) ? data : []);
+                if (!Array.isArray(data)) {
+                    throw new Error(
+                        "Invalid meeting list received."
+                    );
                 }
+
+                if (!controller.signal.aborted) {
+                    setMeetings(data);
+                }
+
             } catch (err) {
+
                 if (!controller.signal.aborted) {
-                    setError(err.message);
+
+                    setMeetingsError(
+                        err.message ||
+                        "Unable to load project meetings."
+                    );
+
+                    setMeetings([]);
                 }
+
             } finally {
+
                 if (!controller.signal.aborted) {
                     setLoadingMeetings(false);
                 }
@@ -282,7 +369,9 @@ function AIMeetingAssistant({ projectId }) {
         loadMeetings();
 
         return () => controller.abort();
+
     }, [projectId]);
+
 
     // Load transcript and saved report for the selected meeting.
     useEffect(() => {
@@ -352,11 +441,62 @@ function AIMeetingAssistant({ projectId }) {
     }, [baseEndpoint, meetingId]);
 
     // Cancel pending operations when leaving this page.
-    useEffect(() => {
-        return () => requestRef.current?.abort();
-    }, []);
+
+    useLayoutEffect(() => {
+
+        setTranscript("");
+        setSavedTranscript("");
+        setInstructions("");
+
+        setReport(null);
+        setTranscriptInfo(null);
+
+        setError("");
+        setMessage("");
+
+        setSaving(false);
+        setAnalyzing(false);
+        setRefreshingReport(false);
+
+        setLoadingMeeting(Boolean(meetingId));
+
+        return () => {
+
+            const controller = requestRef.current;
+
+            requestRef.current = null;
+
+            controller?.abort();
+        };
+
+    }, [
+        projectId,
+        meetingId,
+        requestedMeetingId,
+        invalidMeetingId
+    ]);
+
+
 
     const handleMeetingChange = event => {
+
+        if (busy || requestRef.current) {
+            return;
+        }
+
+        const nextMeetingId = event.target.value;
+
+        if (
+            nextMeetingId === meetingId &&
+            !invalidMeetingId &&
+            (
+                nextMeetingId !== "" ||
+                !params.has("meetingId")
+            )
+        ) {
+            return;
+        }
+
         if (
             hasUnsavedChanges &&
             !window.confirm(
@@ -366,8 +506,11 @@ function AIMeetingAssistant({ projectId }) {
             return;
         }
 
-        setMeetingId(event.target.value);
+        updateParams({
+            meetingId: nextMeetingId || null
+        });
     };
+
 
     const handleSaveTranscript = async () => {
         if (!meetingId || busy || requestRef.current) return;
@@ -399,7 +542,12 @@ function AIMeetingAssistant({ projectId }) {
                 }
             );
 
-            if (controller.signal.aborted) return;
+            if (
+                requestRef.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
 
             const text = data.transcript ?? transcript;
 
@@ -413,13 +561,19 @@ function AIMeetingAssistant({ projectId }) {
 
             setMessage("Meeting transcript saved successfully.");
         } catch (err) {
-            if (!controller.signal.aborted) {
+
+            if (
+                requestRef.current === controller &&
+                !controller.signal.aborted
+            ) {
                 setError(err.message);
             }
         } finally {
-            requestRef.current = null;
 
-            if (!controller.signal.aborted) {
+            if (requestRef.current === controller) {
+
+                requestRef.current = null;
+
                 setSaving(false);
             }
         }
@@ -463,7 +617,12 @@ function AIMeetingAssistant({ projectId }) {
                 }
             );
 
-            if (controller.signal.aborted) return;
+            if (
+                requestRef.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
 
             setReport(data);
 
@@ -477,6 +636,9 @@ function AIMeetingAssistant({ projectId }) {
                 "AI meeting report generated and saved successfully."
             );
         } catch (err) {
+            if (requestRef.current !== controller) {
+                return;
+            }
             if (err.name === "AbortError") {
                 setMessage(
                     "Stopped waiting for analysis. " +
@@ -487,8 +649,13 @@ function AIMeetingAssistant({ projectId }) {
                 setError(err.message);
             }
         } finally {
-            requestRef.current = null;
-            setAnalyzing(false);
+
+            if (requestRef.current === controller) {
+
+                requestRef.current = null;
+
+                setAnalyzing(false);
+            }
         }
     };
 
@@ -508,7 +675,12 @@ function AIMeetingAssistant({ projectId }) {
                 { signal: controller.signal }
             );
 
-            if (controller.signal.aborted) return;
+            if (
+                requestRef.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
 
             setReport(data);
 
@@ -520,7 +692,13 @@ function AIMeetingAssistant({ projectId }) {
 
             setMessage("Saved meeting report retrieved.");
         } catch (err) {
-            if (controller.signal.aborted) return;
+
+            if (
+                requestRef.current !== controller ||
+                controller.signal.aborted
+            ) {
+                return;
+            }
 
             if (err.status === 404) {
                 setReport(null);
@@ -529,9 +707,11 @@ function AIMeetingAssistant({ projectId }) {
                 setError(err.message);
             }
         } finally {
-            requestRef.current = null;
 
-            if (!controller.signal.aborted) {
+            if (requestRef.current === controller) {
+
+                requestRef.current = null;
+
                 setRefreshingReport(false);
             }
         }
@@ -603,6 +783,10 @@ function AIMeetingAssistant({ projectId }) {
 
                 {loadingMeetings ? (
                     <p>Loading project meetings...</p>
+                ) : meetingsError ? (
+                    <div role="alert" style={styles.error}>
+                        {meetingsError}
+                    </div>
                 ) : meetings.length === 0 ? (
                     <p style={styles.muted}>
                         No meetings available. Create a meeting
@@ -628,6 +812,56 @@ function AIMeetingAssistant({ projectId }) {
                             </option>
                         ))}
                     </select>
+                )}
+
+                {params.has("meetingId") && (
+
+                    <div style={{ marginTop: "12px" }}>
+
+                        {invalidMeetingId ? (
+
+                            <div role="alert" style={styles.error}>
+                                Invalid meeting ID.
+                            </div>
+
+                        ) : loadingMeetings ? (
+
+                            <p style={styles.muted}>
+                                Restoring selected meeting...
+                            </p>
+
+                        ) : meetingsError ? (
+
+                            <p style={styles.muted}>
+                                The requested meeting could not be verified.
+                            </p>
+
+                        ) : !selectedMeeting ? (
+
+                            <div role="alert" style={styles.error}>
+                                The requested meeting is unavailable
+                                or you do not have access to it.
+                            </div>
+
+                        ) : null}
+
+                        {meetingContextUnavailable && (
+
+                            <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                    updateParams({ meetingId: null })
+                                }
+                                style={{ marginTop: "8px" }}
+                            >
+                                Clear Meeting Selection
+                            </button>
+
+                        )}
+
+                    </div>
+
                 )}
 
                 {selectedMeeting && (

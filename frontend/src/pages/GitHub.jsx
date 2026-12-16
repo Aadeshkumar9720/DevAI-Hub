@@ -3,8 +3,34 @@ import { apiRequest } from "../api/api";
 import GitHubExplorer from "./GitHubExplorer";
 import GitHubPullRequests from "./GitHubPullRequests";
 import GitHubIssues from "./GitHubIssues";
+import {
+    useQueryNavigation,
+    readTextParam
+} from "../routes/queryParams";
 
 function GitHub({ projectId }) {
+    const { params, updateParams } = useQueryNavigation();
+
+    const requestedBranch = readTextParam(
+        params,
+        "branch",
+        "",
+        255
+    );
+
+    const requestedPath = readTextParam(
+        params,
+        "path",
+        "",
+        2048
+    );
+
+    const requestedFile = readTextParam(
+        params,
+        "file",
+        "",
+        2048
+    );
     // =========================================================
     // CONNECTION
     // =========================================================
@@ -45,8 +71,19 @@ function GitHub({ projectId }) {
     // =========================================================
 
     const [branches, setBranches] = useState([]);
-    const [selectedBranch, setSelectedBranch] =
-        useState("");
+    const getBranchName = branch =>
+        branch.name ??
+        branch.branchName ??
+        branch.ref ??
+        "";
+
+    const selectedBranch = branches.some(
+        branch => getBranchName(branch) === requestedBranch
+    )
+        ? requestedBranch
+        : branches.length > 0
+            ? getBranchName(branches[0])
+            : "";
 
     const [loadingBranches, setLoadingBranches] =
         useState(false);
@@ -113,11 +150,23 @@ function GitHub({ projectId }) {
             setBranches([]);
             setFiles([]);
             setCommits([]);
-            setSelectedBranch("");
             setCurrentPath("");
             setSelectedFile(null);
             setFileContent(null);
-
+            updateParams(
+                {
+                    branch: null,
+                    path: null,
+                    file: null,
+                    issue: null,
+                    issueState: null,
+                    pr: null,
+                    prState: null
+                },
+                {
+                    replace: true
+                }
+            );
         } catch (err) {
             console.error(
                 "Failed to disconnect GitHub:",
@@ -263,34 +312,19 @@ function GitHub({ projectId }) {
                 `/api/projects/${projectId}/github/branches`
             );
 
-            const branchList =
-                Array.isArray(data) ? data : [];
-
-            setBranches(branchList);
-
-            if (branchList.length > 0) {
-                const firstBranch = branchList[0];
-
-                const branchName =
-                    firstBranch.name ??
-                    firstBranch.branchName ??
-                    firstBranch.ref ??
-                    "";
-
-                setSelectedBranch(branchName);
-            } else {
-                setSelectedBranch("");
-            }
-        } catch (err) {
-            console.error(
-                "Failed to load GitHub branches:",
-                err
+            setBranches(
+                Array.isArray(data) ? data : []
             );
+
+        } catch (err) {
+
+            setBranches([]);
 
             setBranchError(
                 err.message ||
                 "Failed to load GitHub branches."
             );
+
         } finally {
             setLoadingBranches(false);
         }
@@ -300,83 +334,9 @@ function GitHub({ projectId }) {
     // LOAD FILES
     // =========================================================
 
-    const loadFiles = async (path = "") => {
-        try {
-            setLoadingFiles(true);
-            setFileError("");
-
-            const endpoint = path
-                ? `/api/projects/${projectId}/github/files?path=${encodeURIComponent(
-                    path
-                )}`
-                : `/api/projects/${projectId}/github/files`;
-
-            const data = await apiRequest(endpoint);
-
-            setFiles(
-                Array.isArray(data) ? data : []
-            );
-
-            setCurrentPath(path);
-        } catch (err) {
-            console.error(
-                "Failed to load GitHub files:",
-                err
-            );
-
-            setFileError(
-                err.message ||
-                "Failed to load repository files."
-            );
-
-            setFiles([]);
-        } finally {
-            setLoadingFiles(false);
-        }
-    };
-
     // =========================================================
     // LOAD FILE CONTENT
     // =========================================================
-
-    const loadFileContent = async (file) => {
-        const path =
-            file.path ??
-            file.filePath ??
-            file.name ??
-            "";
-
-        if (!path) {
-            return;
-        }
-
-        try {
-            setLoadingFileContent(true);
-            setFileContentError("");
-            setSelectedFile(file);
-            setFileContent(null);
-
-            const data = await apiRequest(
-                `/api/projects/${projectId}/github/files/content?path=${encodeURIComponent(
-                    path
-                )}`
-            );
-
-            setFileContent(data);
-        } catch (err) {
-            console.error(
-                "Failed to load file content:",
-                err
-            );
-
-            setFileContentError(
-                err.message ||
-                "Failed to load file content."
-            );
-        } finally {
-            setLoadingFileContent(false);
-        }
-    };
 
     // =========================================================
     // LOAD COMMITS
@@ -410,6 +370,28 @@ function GitHub({ projectId }) {
             setLoadingCommits(false);
         }
     };
+    const isValidRepositoryPath = path => {
+
+        if (path === "") {
+            return true;
+        }
+
+        if (
+            path.length > 2048 ||
+            path.startsWith("/") ||
+            path.includes("\\") ||
+            /[\u0000-\u001F\u007F]/.test(path)
+        ) {
+            return false;
+        }
+
+        return path.split("/").every(
+            segment =>
+                segment !== "" &&
+                segment !== "." &&
+                segment !== ".."
+        );
+    };
 
     // =========================================================
     // INITIAL CONNECTION
@@ -435,20 +417,180 @@ function GitHub({ projectId }) {
     // =========================================================
 
     useEffect(() => {
-        if (linkedRepository) {
+
+        if (connection?.connected && linkedRepository) {
+
             loadBranches();
-            loadFiles("");
             loadCommits();
+
         } else {
+
             setBranches([]);
-            setSelectedBranch("");
-            setFiles([]);
             setCommits([]);
-            setCurrentPath("");
-            setSelectedFile(null);
-            setFileContent(null);
+
         }
-    }, [linkedRepository, projectId]);
+
+    }, [connection?.connected, linkedRepository, projectId]);
+
+    const [explorerReloadKey, setExplorerReloadKey] =
+        useState(0);
+
+    useEffect(() => {
+
+        const controller = new AbortController();
+
+        let active = true;
+
+        setFiles([]);
+        setSelectedFile(null);
+        setFileContent(null);
+        setFileError("");
+        setFileContentError("");
+        setLoadingFiles(false);
+        setLoadingFileContent(false);
+        setCurrentPath("");
+
+        if (!connection?.connected || !linkedRepository) {
+            return () => {
+                active = false;
+                controller.abort();
+            };
+        }
+
+        const restoreExplorer = async () => {
+
+            if (
+                !isValidRepositoryPath(requestedPath) ||
+                !isValidRepositoryPath(requestedFile)
+            ) {
+                setFileError("Invalid repository path.");
+                return;
+            }
+
+            try {
+
+                setLoadingFiles(true);
+                setCurrentPath(requestedPath);
+
+                const base =
+                    `/api/projects/${projectId}/github/files`;
+
+                const endpoint = requestedPath
+                    ? `${base}?path=${encodeURIComponent(
+                        requestedPath
+                    )}`
+                    : base;
+
+                const data = await apiRequest(
+                    endpoint,
+                    {
+                        signal: controller.signal
+                    }
+                );
+
+                if (!active) {
+                    return;
+                }
+
+                const fileList =
+                    Array.isArray(data) ? data : [];
+
+                setFiles(fileList);
+                setLoadingFiles(false);
+
+                if (!requestedFile) {
+                    return;
+                }
+
+                const file = fileList.find(
+                    item =>
+                        getFilePath(item) === requestedFile &&
+                        !isDirectory(item)
+                );
+
+                if (!file) {
+
+                    setFileContentError(
+                        "The requested file is unavailable."
+                    );
+
+                    return;
+                }
+
+                setSelectedFile(file);
+                setLoadingFileContent(true);
+
+                try {
+
+                    const content = await apiRequest(
+                        `${base}/content?path=${encodeURIComponent(
+                            requestedFile
+                        )}`,
+                        {
+                            signal: controller.signal
+                        }
+                    );
+
+                    if (active) {
+                        setFileContent(content);
+                    }
+
+                } catch (err) {
+
+                    if (active) {
+                        setFileContentError(
+                            err.message ||
+                            "Failed to load file content."
+                        );
+                    }
+
+                } finally {
+
+                    if (active) {
+                        setLoadingFileContent(false);
+                    }
+
+                }
+
+            } catch (err) {
+
+                if (active) {
+
+                    setFileError(
+                        err.message ||
+                        "Failed to load repository files."
+                    );
+
+                    setFiles([]);
+
+                }
+
+            } finally {
+
+                if (active) {
+                    setLoadingFiles(false);
+                }
+
+            }
+        };
+
+        restoreExplorer();
+
+        return () => {
+
+            active = false;
+            controller.abort();
+
+        };
+
+    }, [
+        projectId,
+        connection?.connected,
+        linkedRepository,
+        requestedPath,
+        requestedFile,
+        explorerReloadKey
+    ]);
 
     // =========================================================
     // FILTER REPOSITORIES
@@ -552,6 +694,21 @@ function GitHub({ projectId }) {
                 }
             );
 
+            updateParams(
+                {
+                    branch: null,
+                    path: null,
+                    file: null,
+                    issue: null,
+                    issueState: null,
+                    pr: null,
+                    prState: null
+                },
+                {
+                    replace: true
+                }
+            );
+
             setLinkedRepository(data);
 
             await loadLinkedRepository();
@@ -596,6 +753,21 @@ function GitHub({ projectId }) {
             );
 
             setLinkedRepository(null);
+            updateParams(
+                {
+                    branch: null,
+                    path: null,
+                    file: null,
+                    issue: null,
+                    issueState: null,
+                    pr: null,
+                    prState: null
+
+                },
+                {
+                    replace: true
+                }
+            );
         } catch (err) {
             console.error(
                 "Failed to unlink GitHub repository:",
@@ -649,23 +821,39 @@ function GitHub({ projectId }) {
         );
     };
 
-    const openDirectory = (file) => {
+    const openDirectory = file => {
+
         const path = getFilePath(file);
 
         if (!path) {
             return;
         }
 
-        setSelectedFile(null);
-        setFileContent(null);
-
-        loadFiles(path);
+        updateParams({
+            path: path,
+            file: null
+        });
     };
 
     const goToRoot = () => {
-        setSelectedFile(null);
-        setFileContent(null);
-        loadFiles("");
+
+        updateParams({
+            path: null,
+            file: null
+        });
+    };
+
+    const openRepositoryFile = file => {
+
+        const path = getFilePath(file);
+
+        if (!path) {
+            return;
+        }
+
+        updateParams({
+            file: path
+        });
     };
 
     // =========================================================
@@ -1247,14 +1435,10 @@ function GitHub({ projectId }) {
                                         value={
                                             selectedBranch
                                         }
-                                        onChange={(
-                                            event
-                                        ) =>
-                                            setSelectedBranch(
-                                                event
-                                                    .target
-                                                    .value
-                                            )
+                                        onChange={event =>
+                                            updateParams({
+                                                branch: event.target.value
+                                            })
                                         }
                                     >
                                         {branches.length ===
@@ -1386,9 +1570,7 @@ function GitHub({ projectId }) {
 
                                         <button
                                             onClick={() =>
-                                                loadFiles(
-                                                    currentPath
-                                                )
+                                                setExplorerReloadKey(key => key + 1)
                                             }
                                             disabled={
                                                 loadingFiles
@@ -1437,7 +1619,11 @@ function GitHub({ projectId }) {
                                             }
                                         </p>
                                     )}
-
+                                    {fileContentError && !selectedFile && (
+                                        <p style={{ color: "#b02a37" }}>
+                                            {fileContentError}
+                                        </p>
+                                    )}
                                     {loadingFiles ? (
                                         <p>
                                             Loading
@@ -1478,12 +1664,8 @@ function GitHub({ projectId }) {
                                                             )}-${index}`}
                                                             onClick={() =>
                                                                 directory
-                                                                    ? openDirectory(
-                                                                        file
-                                                                    )
-                                                                    : loadFileContent(
-                                                                        file
-                                                                    )
+                                                                    ? openDirectory(file)
+                                                                    : openRepositoryFile(file)
                                                             }
                                                             style={{
                                                                 display:

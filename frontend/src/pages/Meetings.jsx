@@ -1,6 +1,10 @@
 import { apiRequest } from "../api/api";
 import { useEffect, useRef, useState } from "react";
 import { createWebRTCSocket } from "../api/webrtcSocket";
+import {
+    useQueryNavigation,
+    readIdParam
+} from "../routes/queryParams";
 
 const ICE_SERVERS = {
     iceServers: [
@@ -10,72 +14,51 @@ const ICE_SERVERS = {
     ]
 };
 
+// A project change must unmount the old workspace and clean up any active call.
 function Meetings({ projectId }) {
+    return <MeetingsWorkspace key={projectId} projectId={projectId} />;
+}
+
+function MeetingsWorkspace({ projectId }) {
+    const { params, updateParams } = useQueryNavigation();
+
+    // URL selection is navigation state only. It must never start media.
+    const requestedMeetingId = readIdParam(params, "meetingId");
+    const hasMeetingParam = params.has("meetingId");
+    const invalidMeetingId = hasMeetingParam && requestedMeetingId === null;
+
     const [meetings, setMeetings] = useState([]);
+    const [meetingsLoadStatus, setMeetingsLoadStatus] = useState("loading");
     const [error, setError] = useState("");
+
+    const selectedMeeting = meetingsLoadStatus === "loaded" &&
+    requestedMeetingId !== null
+        ? meetings.find((meeting) =>
+        Number(meeting.id) === Number(requestedMeetingId)
+    ) || null
+        : null;
+
+    const unavailableMeeting = meetingsLoadStatus === "loaded" &&
+        requestedMeetingId !== null && !selectedMeeting;
 
     const [title, setTitle] = useState("");
     const [description, setDescription] = useState("");
     const [scheduledAt, setScheduledAt] = useState("");
 
-    const [selectedMeetingId, setSelectedMeetingId] =
+    const [activeMeetingId, setActiveMeetingId] =
         useState(null);
 
     const [inMeeting, setInMeeting] =
         useState(false);
 
-    const [localStream, setLocalStream] =
-        useState(null);
-
     const [webRTCSocketConnected, setWebRTCSocketConnected] =
         useState(false);
 
+    const [peerStatus, setPeerStatus] = useState("waiting");
+    const [remotePlaybackBlocked, setRemotePlaybackBlocked] = useState(false);
+
     const localVideoRef = useRef(null);
-    const webRTCSocketRef = useRef(null);
-    const peerConnectionRef = useRef(null);
-
-    /*
-     * ============================
-     * WebRTC READY HANDSHAKE STATE
-     * ============================
-     */
-
-    // Unique value used to recognize our own READY message.
-    const readyTokenRef = useRef(null);
-
-    // Our numeric user ID returned by the backend.
-    const localUserIdRef = useRef(null);
-
-    // Other participant's numeric user ID.
-    const remoteUserIdRef = useRef(null);
-
-    // Prevent creating more than one OFFER.
-    const offerCreatedRef = useRef(false);
-
-    // Prevent duplicate READY messages.
-    const readySentRef = useRef(false);
-
-    /*
-     * ICE candidates that we sent.
-     *
-     * The backend broadcasts our own message back to us,
-     * so this allows us to ignore our own echoed ICE.
-     */
-    const sentIceCandidatesRef = useRef(
-        new Set()
-    );
-
-    /*
-     * ICE candidates can arrive before the remote
-     * description is available.
-     */
-    const pendingIceCandidatesRef = useRef([]);
-
-    /*
-     * Used when READY arrives before the peer connection
-     * has been created.
-     */
-    const maybeCreateOfferRef = useRef(null);
+    const remoteVideoRef = useRef(null);
 
     /*
      * ============================
@@ -84,952 +67,690 @@ function Meetings({ projectId }) {
      */
 
     useEffect(() => {
-        const loadMeetings = async () => {
-            try {
-                const data =
-                    await apiRequest(
-                        `/api/projects/${projectId}/meetings`
-                    );
+        let cancelled = false;
 
-                setMeetings(data);
+        const loadMeetings = async () => {
+            setMeetingsLoadStatus("loading");
+
+            try {
+                const data = await apiRequest(
+                    `/api/projects/${projectId}/meetings`
+                );
+
+                if (!Array.isArray(data)) {
+                    throw new Error("Invalid meetings response.");
+                }
+
+                if (!cancelled) {
+                    setMeetings(data);
+                    setMeetingsLoadStatus("loaded");
+                }
             } catch (error) {
-                setError(error.message);
+                if (!cancelled) {
+                    setMeetingsLoadStatus("error");
+                    setError(error.message);
+                }
             }
         };
 
         loadMeetings();
-    }, [projectId]);
-
-    /*
-     * ============================
-     * START LOCAL MEDIA
-     * ============================
-     */
-
-    useEffect(() => {
-        if (!inMeeting) {
-            return;
-        }
-
-        const startLocalMedia = async () => {
-            try {
-                const stream =
-                    await navigator.mediaDevices.getUserMedia(
-                        {
-                            video: true,
-                            audio: true
-                        }
-                    );
-
-                setLocalStream(stream);
-
-                if (localVideoRef.current) {
-                    localVideoRef.current.srcObject =
-                        stream;
-                }
-
-                console.log(
-                    "Local camera and microphone started"
-                );
-            } catch (error) {
-                console.error(
-                    "Camera/microphone error:",
-                    error
-                );
-
-                setError(
-                    "Unable to access camera or microphone."
-                );
-            }
-        };
-
-        startLocalMedia();
 
         return () => {
-            /*
-             * Do not stop the stream here.
-             *
-             * handleLeaveMeeting() handles the final
-             * cleanup when the user leaves.
-             */
+            cancelled = true;
         };
-    }, [inMeeting]);
+    }, [projectId]);
+
+    const handleSelectMeeting = (meetingId) => {
+        updateParams({ meetingId });
+    };
+
+    const handleClearMeetingSelection = () => {
+        updateParams({ meetingId: null });
+    };
+
+    const handleJoinMeeting = (meeting) => {
+        if (inMeeting || meeting.status !== "LIVE" ||
+            !meetings.some((item) => item.id === meeting.id)) {
+            return;
+        }
+
+        setError("");
+        handleSelectMeeting(meeting.id);
+
+        // Only an explicit click on Join Meeting can start the WebRTC session.
+        setActiveMeetingId(meeting.id);
+        setInMeeting(true);
+    };
 
     /*
-     * ============================
-     * WEBRTC STOMP CONNECTION
-     * ============================
+     * One WebRTC session owns the local media, STOMP subscription and peer
+     * connection. READY is sent only after a peer with local tracks exists.
      */
-
     useEffect(() => {
-        if (
-            !inMeeting ||
-            !selectedMeetingId
-        ) {
+        if (!inMeeting || !activeMeetingId) {
             return;
         }
 
-        const token =
-            localStorage.getItem("token");
+        let disposed = false;
+        let stream = null;
+        let client = null;
+        let connection = null;
 
-        if (!token) {
-            console.error(
-                "JWT token not found"
-            );
-            return;
-        }
+        const destination =
+            `/app/projects/${projectId}/meeting/${activeMeetingId}/signal`;
+        const topic =
+            `/topic/projects/${projectId}/meeting/${activeMeetingId}/signal`;
 
-        /*
-         * Reset handshake state for this meeting.
-         */
-        readyTokenRef.current =
+        const createReadyToken = () =>
             typeof crypto !== "undefined" &&
-            crypto.randomUUID
+            typeof crypto.randomUUID === "function"
                 ? crypto.randomUUID()
                 : `${Date.now()}-${Math.random()}`;
 
-        localUserIdRef.current = null;
-        remoteUserIdRef.current = null;
-        offerCreatedRef.current = false;
-        readySentRef.current = false;
-
-        const client =
-            createWebRTCSocket(token);
-
-        client.onConnect = () => {
-            console.log(
-                "WebRTC WebSocket connected"
-            );
-
-            setWebRTCSocketConnected(true);
-
-            /*
-             * IMPORTANT:
-             *
-             * Subscribe FIRST.
-             *
-             * Only after the subscription is active
-             * do we send READY.
-             */
-            client.subscribe(
-                `/topic/projects/${projectId}/meeting/${selectedMeetingId}/signal`,
-                async (message) => {
-                    try {
-                        const signal =
-                            JSON.parse(
-                                message.body
-                            );
-
-                        console.log(
-                            "WebRTC signal received:",
-                            signal
-                        );
-
-                        /*
-                         * ============================
-                         * READY
-                         * ============================
-                         */
-
-                        if (
-                            signal.type ===
-                            "READY"
-                        ) {
-                            /*
-                             * Our READY message is
-                             * identified by its unique token.
-                             */
-                            if (
-                                signal.data ===
-                                readyTokenRef.current
-                            ) {
-                                localUserIdRef.current =
-                                    signal.senderId;
-
-                                console.log(
-                                    "Local WebRTC user ID:",
-                                    signal.senderId
-                                );
-                            } else {
-                                /*
-                                 * This READY came from
-                                 * another participant.
-                                 */
-                                remoteUserIdRef.current =
-                                    signal.senderId;
-
-                                console.log(
-                                    "Remote WebRTC user ID:",
-                                    signal.senderId
-                                );
-                            }
-
-                            /*
-                             * Now that the local and remote
-                             * IDs may be known, check whether
-                             * this participant should create
-                             * the OFFER.
-                             */
-                            if (
-                                maybeCreateOfferRef.current
-                            ) {
-                                maybeCreateOfferRef.current();
-                            }
-
-                            return;
-                        }
-
-                        /*
-                         * ============================
-                         * ICE CANDIDATE
-                         * ============================
-                         */
-
-                        if (
-                            signal.type ===
-                            "ICE_CANDIDATE"
-                        ) {
-                            const candidateData =
-                                signal.data;
-
-                            /*
-                             * Ignore our own ICE using
-                             * sender ID when available.
-                             */
-                            if (
-                                localUserIdRef.current !== null &&
-                                signal.senderId ===
-                                localUserIdRef.current
-                            ) {
-                                console.log(
-                                    "Ignoring own ICE candidate"
-                                );
-
-                                return;
-                            }
-
-                            /*
-                             * Additional protection for
-                             * echoed candidates.
-                             */
-                            if (
-                                sentIceCandidatesRef.current.has(
-                                    candidateData
-                                )
-                            ) {
-                                console.log(
-                                    "Ignoring own echoed ICE candidate"
-                                );
-
-                                return;
-                            }
-
-                            const candidate =
-                                JSON.parse(
-                                    candidateData
-                                );
-
-                            /*
-                             * Peer connection may not exist yet.
-                             */
-                            if (
-                                !peerConnectionRef.current
-                            ) {
-                                pendingIceCandidatesRef.current.push(
-                                    candidate
-                                );
-
-                                console.log(
-                                    "ICE candidate queued because peer connection is not ready"
-                                );
-
-                                return;
-                            }
-
-                            /*
-                             * Remote description may not exist yet.
-                             */
-                            if (
-                                !peerConnectionRef
-                                    .current
-                                    .remoteDescription
-                            ) {
-                                pendingIceCandidatesRef.current.push(
-                                    candidate
-                                );
-
-                                console.log(
-                                    "ICE candidate queued"
-                                );
-
-                                return;
-                            }
-
-                            try {
-                                await peerConnectionRef.current.addIceCandidate(
-                                    candidate
-                                );
-
-                                console.log(
-                                    "Remote ICE candidate added"
-                                );
-                            } catch (error) {
-                                console.error(
-                                    "Error adding remote ICE candidate:",
-                                    error
-                                );
-                            }
-
-                            return;
-                        }
-
-                        /*
-                         * ============================
-                         * OFFER
-                         * ============================
-                         */
-
-                        if (
-                            signal.type ===
-                            "OFFER"
-                        ) {
-                            const offer =
-                                JSON.parse(
-                                    signal.data
-                                );
-
-                            /*
-                             * Ignore our own OFFER.
-                             */
-                            if (
-                                localUserIdRef.current !== null &&
-                                signal.senderId ===
-                                localUserIdRef.current
-                            ) {
-                                console.log(
-                                    "Ignoring own OFFER"
-                                );
-
-                                return;
-                            }
-
-                            if (
-                                !peerConnectionRef.current
-                            ) {
-                                console.error(
-                                    "Peer connection not ready for OFFER"
-                                );
-
-                                return;
-                            }
-
-                            const peerConnection =
-                                peerConnectionRef.current;
-
-                            try {
-                                /*
-                                 * Set remote OFFER.
-                                 */
-                                await peerConnection.setRemoteDescription(
-                                    new RTCSessionDescription(
-                                        offer
-                                    )
-                                );
-
-                                console.log(
-                                    "Remote OFFER set successfully"
-                                );
-
-                                /*
-                                 * Apply queued ICE candidates.
-                                 */
-                                if (
-                                    pendingIceCandidatesRef
-                                        .current
-                                        .length > 0
-                                ) {
-                                    const queuedCandidates =
-                                        pendingIceCandidatesRef.current;
-
-                                    pendingIceCandidatesRef.current =
-                                        [];
-
-                                    for (
-                                        const candidate of queuedCandidates
-                                        ) {
-                                        try {
-                                            await peerConnection.addIceCandidate(
-                                                candidate
-                                            );
-
-                                            console.log(
-                                                "Queued ICE candidate added"
-                                            );
-                                        } catch (
-                                            error
-                                            ) {
-                                            console.error(
-                                                "Error adding queued ICE candidate:",
-                                                error
-                                            );
-                                        }
-                                    }
-                                }
-
-                                /*
-                                 * Create ANSWER.
-                                 */
-                                const answer =
-                                    await peerConnection.createAnswer();
-
-                                await peerConnection.setLocalDescription(
-                                    answer
-                                );
-
-                                if (
-                                    webRTCSocketRef.current &&
-                                    webRTCSocketRef.current.connected
-                                ) {
-                                    webRTCSocketRef.current.publish(
-                                        {
-                                            destination:
-                                                `/app/projects/${projectId}/meeting/${selectedMeetingId}/signal`,
-
-                                            body: JSON.stringify(
-                                                {
-                                                    type: "ANSWER",
-                                                    data: JSON.stringify(
-                                                        answer
-                                                    )
-                                                }
-                                            )
-                                        }
-                                    );
-
-                                    console.log(
-                                        "WebRTC ANSWER sent"
-                                    );
-                                }
-                            } catch (error) {
-                                console.error(
-                                    "Error handling WebRTC OFFER:",
-                                    error
-                                );
-                            }
-
-                            return;
-                        }
-
-                        /*
-                         * ============================
-                         * ANSWER
-                         * ============================
-                         */
-
-                        if (
-                            signal.type ===
-                            "ANSWER"
-                        ) {
-                            const answer =
-                                JSON.parse(
-                                    signal.data
-                                );
-
-                            /*
-                             * Ignore our own ANSWER.
-                             */
-                            if (
-                                localUserIdRef.current !== null &&
-                                signal.senderId ===
-                                localUserIdRef.current
-                            ) {
-                                console.log(
-                                    "Ignoring own ANSWER"
-                                );
-
-                                return;
-                            }
-
-                            if (
-                                !peerConnectionRef.current
-                            ) {
-                                return;
-                            }
-
-                            const peerConnection =
-                                peerConnectionRef.current;
-
-                            try {
-                                /*
-                                 * ANSWER is only valid when
-                                 * we created a local OFFER.
-                                 */
-                                if (
-                                    peerConnection.signalingState !==
-                                    "have-local-offer"
-                                ) {
-                                    console.log(
-                                        "Ignoring ANSWER because peer connection is not waiting for one"
-                                    );
-
-                                    return;
-                                }
-
-                                await peerConnection.setRemoteDescription(
-                                    new RTCSessionDescription(
-                                        answer
-                                    )
-                                );
-
-                                console.log(
-                                    "Remote ANSWER set successfully"
-                                );
-
-                                /*
-                                 * Apply queued ICE candidates.
-                                 */
-                                if (
-                                    pendingIceCandidatesRef
-                                        .current
-                                        .length > 0
-                                ) {
-                                    const queuedCandidates =
-                                        pendingIceCandidatesRef.current;
-
-                                    pendingIceCandidatesRef.current =
-                                        [];
-
-                                    for (
-                                        const candidate of queuedCandidates
-                                        ) {
-                                        try {
-                                            await peerConnection.addIceCandidate(
-                                                candidate
-                                            );
-
-                                            console.log(
-                                                "Queued ICE candidate added"
-                                            );
-                                        } catch (
-                                            error
-                                            ) {
-                                            console.error(
-                                                "Error adding queued ICE candidate:",
-                                                error
-                                            );
-                                        }
-                                    }
-                                }
-                            } catch (error) {
-                                console.error(
-                                    "Error handling WebRTC ANSWER:",
-                                    error
-                                );
-                            }
-
-                            return;
-                        }
-                    } catch (error) {
-                        console.error(
-                            "Error processing WebRTC signal:",
-                            error
-                        );
-                    }
-                }
-            );
-
-            console.log(
-                "Subscribed to WebRTC meeting:",
-                selectedMeetingId
-            );
-
-            /*
-             * ============================
-             * SEND READY
-             * ============================
-             *
-             * Subscription is now active.
-             */
-            if (!readySentRef.current) {
-                client.publish(
-                    {
-                        destination:
-                            `/app/projects/${projectId}/meeting/${selectedMeetingId}/signal`,
-
-                        body: JSON.stringify(
-                            {
-                                type: "READY",
-                                data:
-                                readyTokenRef.current
-                            }
-                        )
-                    }
-                );
-
-                readySentRef.current = true;
-
-                console.log(
-                    "WebRTC READY sent"
-                );
+        const isCurrent = (session) =>
+            !disposed && connection === session &&
+            client !== null && client.connected;
+
+        const publish = (session, type, data) => {
+            if (!isCurrent(session)) {
+                return false;
             }
-        };
-
-        client.onStompError = (
-            frame
-        ) => {
-            console.error(
-                "WebRTC STOMP error:",
-                frame.headers["message"]
-            );
-        };
-
-        client.onWebSocketError = (
-            error
-        ) => {
-            console.error(
-                "WebRTC WebSocket error:",
-                error
-            );
-        };
-
-        webRTCSocketRef.current =
-            client;
-
-        client.activate();
-
-        return () => {
-            client.deactivate();
-
-            webRTCSocketRef.current =
-                null;
-
-            setWebRTCSocketConnected(
-                false
-            );
-
-            console.log(
-                "WebRTC WebSocket disconnected"
-            );
-        };
-    }, [
-        inMeeting,
-        selectedMeetingId,
-        projectId
-    ]);
-
-    /*
-     * ============================
-     * CREATE RTCPeerConnection
-     * ============================
-     */
-
-    useEffect(() => {
-        if (
-            !inMeeting ||
-            !localStream ||
-            !webRTCSocketConnected
-        ) {
-            return;
-        }
-
-        const peerConnection =
-            new RTCPeerConnection(
-                ICE_SERVERS
-            );
-
-        peerConnectionRef.current =
-            peerConnection;
-
-        /*
-         * Reset signaling state.
-         */
-        localUserIdRef.current = null;
-        remoteUserIdRef.current = null;
-        offerCreatedRef.current = false;
-
-        sentIceCandidatesRef.current.clear();
-
-        pendingIceCandidatesRef.current =
-            [];
-
-        /*
-         * Add local media tracks.
-         */
-        localStream
-            .getTracks()
-            .forEach((track) => {
-                peerConnection.addTrack(
-                    track,
-                    localStream
-                );
-            });
-
-        console.log(
-            "Local media tracks added to peer connection"
-        );
-
-        /*
-         * ============================
-         * REMOTE MEDIA
-         * ============================
-         */
-
-        peerConnection.ontrack = (
-            event
-        ) => {
-            console.log(
-                "Remote media track received"
-            );
-
-            const [
-                remoteStream
-            ] = event.streams;
-
-            const remoteVideo =
-                document.getElementById(
-                    "remoteVideo"
-                );
-
-            if (remoteVideo) {
-                remoteVideo.srcObject =
-                    remoteStream;
-
-                console.log(
-                    "Remote video stream attached"
-                );
-            }
-        };
-
-        /*
-         * ============================
-         * ICE CANDIDATE
-         * ============================
-         */
-
-        peerConnection.onicecandidate = (
-            event
-        ) => {
-            if (!event.candidate) {
-                return;
-            }
-
-            if (
-                webRTCSocketRef.current &&
-                webRTCSocketRef.current.connected
-            ) {
-                const candidateData =
-                    JSON.stringify(
-                        event.candidate
-                    );
-
-                /*
-                 * Remember our candidate so
-                 * the echoed copy can be ignored.
-                 */
-                sentIceCandidatesRef.current.add(
-                    candidateData
-                );
-
-                webRTCSocketRef.current.publish(
-                    {
-                        destination:
-                            `/app/projects/${projectId}/meeting/${selectedMeetingId}/signal`,
-
-                        body: JSON.stringify(
-                            {
-                                type:
-                                    "ICE_CANDIDATE",
-
-                                data:
-                                candidateData
-                            }
-                        )
-                    }
-                );
-
-                console.log(
-                    "WebRTC ICE candidate sent"
-                );
-            }
-        };
-
-        /*
-         * ============================
-         * CREATE OFFER
-         * ============================
-         *
-         * Only the participant with the
-         * smaller user ID creates the OFFER.
-         *
-         * This completely removes the
-         * simultaneous OFFER collision.
-         */
-
-        const createOffer = async () => {
-            if (
-                offerCreatedRef.current
-            ) {
-                return;
-            }
-
-            if (
-                !peerConnectionRef.current
-            ) {
-                return;
-            }
-
-            if (
-                !webRTCSocketRef.current ||
-                !webRTCSocketRef.current.connected
-            ) {
-                return;
-            }
-
-            const localUserId =
-                localUserIdRef.current;
-
-            const remoteUserId =
-                remoteUserIdRef.current;
-
-            if (
-                localUserId === null ||
-                remoteUserId === null
-            ) {
-                console.log(
-                    "Waiting for both WebRTC user IDs"
-                );
-
-                return;
-            }
-
-            /*
-             * Smaller user ID becomes the caller.
-             */
-            if (
-                localUserId >=
-                remoteUserId
-            ) {
-                console.log(
-                    "This participant will wait for the remote OFFER"
-                );
-
-                return;
-            }
-
-            /*
-             * Mark immediately to prevent
-             * duplicate offers.
-             */
-            offerCreatedRef.current =
-                true;
 
             try {
-                const offer =
-                    await peerConnection.createOffer();
-
-                await peerConnection.setLocalDescription(
-                    offer
-                );
-
-                webRTCSocketRef.current.publish(
-                    {
-                        destination:
-                            `/app/projects/${projectId}/meeting/${selectedMeetingId}/signal`,
-
-                        body: JSON.stringify(
-                            {
-                                type: "OFFER",
-
-                                data: JSON.stringify(
-                                    offer
-                                )
-                            }
-                        )
-                    }
-                );
-
-                console.log(
-                    "WebRTC OFFER sent by deterministic caller"
-                );
+                client.publish({
+                    destination,
+                    body: JSON.stringify({ type, data })
+                });
+                return true;
             } catch (error) {
-                /*
-                 * Allow retry if offer creation
-                 * itself failed.
-                 */
-                offerCreatedRef.current =
-                    false;
-
-                console.error(
-                    "Error creating WebRTC OFFER:",
-                    error
-                );
+                console.error("WebRTC signal send failed:", type, error);
+                return false;
             }
         };
 
-        /*
-         * Store function in ref so the
-         * STOMP READY handler can call it.
-         */
-        maybeCreateOfferRef.current =
-            createOffer;
+        const sendReady = (session) => {
+            if (!session.peer || session.peer.signalingState === "closed") {
+                return false;
+            }
 
-        console.log(
-            "WebRTC peer connection created"
-        );
+            if (publish(session, "READY", session.token)) {
+                console.log("WebRTC READY sent");
+                return true;
+            }
 
-        /*
-         * READY may have arrived before
-         * the peer connection was created.
-         *
-         * Check once now.
-         */
-        createOffer();
+            return false;
+        };
 
-        /*
-         * ============================
-         * CLEANUP
-         * ============================
-         */
+        // Preserve the existing SDP/ICE JSON fields and include session tokens
+        // to reject delayed messages from previous connections after refresh.
+        const sendPeerSignal = (session, type, payload) =>
+            publish(session, type, JSON.stringify({
+                ...payload,
+                senderReadyToken: session.token,
+                recipientReadyToken: session.remoteToken
+            }));
+
+        const clearRemoteVideo = () => {
+            if (remoteVideoRef.current) {
+                remoteVideoRef.current.srcObject = null;
+            }
+        };
+
+        const closePeer = (session) => {
+            const peer = session.peer;
+            session.peer = null;
+            session.pendingIce = [];
+            session.offerSent = false;
+
+            if (peer) {
+                peer.ontrack = null;
+                peer.onicecandidate = null;
+                peer.onconnectionstatechange = null;
+                peer.oniceconnectionstatechange = null;
+                peer.close();
+            }
+
+            clearRemoteVideo();
+            if (!disposed) {
+                setRemotePlaybackBlocked(false);
+            }
+        };
+
+        const closeConnection = () => {
+            const session = connection;
+            connection = null;
+
+            if (!session) {
+                return;
+            }
+
+            if (session.readyTimer !== null) {
+                clearInterval(session.readyTimer);
+            }
+
+            closePeer(session);
+            session.pendingSignals = [];
+        };
+
+        const setupPeer = (session) => {
+            closePeer(session);
+            const peer = new RTCPeerConnection(ICE_SERVERS);
+            session.peer = peer;
+
+            stream.getTracks().forEach((track) => {
+                peer.addTrack(track, stream);
+            });
+
+            // Some browsers deliver individual tracks without event.streams.
+            const fallbackStream = new MediaStream();
+
+            peer.ontrack = (event) => {
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                const remoteStream = event.streams[0] || fallbackStream;
+                if (!event.streams[0] &&
+                    !fallbackStream.getTracks().includes(event.track)) {
+                    fallbackStream.addTrack(event.track);
+                }
+
+                const video = remoteVideoRef.current;
+                if (video) {
+                    if (video.srcObject !== remoteStream) {
+                        video.srcObject = remoteStream;
+                    }
+                    video.play().then(() => {
+                        if (isCurrent(session) && session.peer === peer) {
+                            setRemotePlaybackBlocked(false);
+                        }
+                    }).catch((error) => {
+                        if (isCurrent(session) && session.peer === peer &&
+                            error.name !== "AbortError") {
+                            setRemotePlaybackBlocked(true);
+                            console.warn("Remote autoplay blocked:", error);
+                        }
+                    });
+                }
+
+                console.log("Remote media track received:", event.track.kind);
+            };
+
+            peer.onicecandidate = (event) => {
+                if (!event.candidate || !isCurrent(session) ||
+                    session.peer !== peer || !session.remoteToken) {
+                    return;
+                }
+
+                if (sendPeerSignal(
+                    session,
+                    "ICE_CANDIDATE",
+                    event.candidate.toJSON()
+                )) {
+                    console.log("WebRTC ICE candidate sent");
+                }
+            };
+
+            peer.onconnectionstatechange = () => {
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                const state = peer.connectionState;
+                console.log("WebRTC connection state:", state);
+
+                if (state === "connected") {
+                    setPeerStatus("connected");
+                } else if (state === "failed") {
+                    setPeerStatus("failed");
+                } else if (state === "disconnected") {
+                    setPeerStatus("disconnected");
+                } else if (state === "connecting") {
+                    setPeerStatus("connecting");
+                }
+            };
+
+            peer.oniceconnectionstatechange = () => {
+                if (isCurrent(session) && session.peer === peer) {
+                    console.log("WebRTC ICE state:", peer.iceConnectionState);
+                }
+            };
+
+            console.log("WebRTC peer connection created; local tracks added");
+            return peer;
+        };
+
+        const flushIce = async (session, peer) => {
+            while (session.pendingIce.length > 0 &&
+            isCurrent(session) && session.peer === peer) {
+                const candidate = session.pendingIce.shift();
+                try {
+                    await peer.addIceCandidate(candidate);
+                } catch (error) {
+                    console.warn("Unable to apply queued ICE candidate:", error);
+                }
+            }
+        };
+
+        const maybeCreateOffer = async (session) => {
+            if (!isCurrent(session) || !session.peer ||
+                session.offerSent ||
+                session.localId === null || session.remoteId === null ||
+                session.localId >= session.remoteId) {
+                return;
+            }
+
+            const peer = session.peer;
+            try {
+                // If publishing failed after setting the description, retry
+                // sending that description instead of generating another offer.
+                if (peer.signalingState === "stable") {
+                    const offer = await peer.createOffer();
+                    if (!isCurrent(session) || session.peer !== peer) {
+                        return;
+                    }
+                    await peer.setLocalDescription(offer);
+                }
+
+                if (!isCurrent(session) || session.peer !== peer ||
+                    peer.signalingState !== "have-local-offer") {
+                    return;
+                }
+
+                if (sendPeerSignal(session, "OFFER", {
+                    type: peer.localDescription.type,
+                    sdp: peer.localDescription.sdp
+                })) {
+                    session.offerSent = true;
+                    setPeerStatus("connecting");
+                    console.log("WebRTC OFFER sent by deterministic caller");
+                }
+            } catch (error) {
+                if (isCurrent(session) && session.peer === peer) {
+                    console.error("Error creating WebRTC OFFER:", error);
+                }
+            }
+        };
+
+        const processPeerSignal = async (session, signal) => {
+            const peer = session.peer;
+            if (!isCurrent(session) || !peer ||
+                session.localId === null || session.remoteId === null ||
+                signal.senderId !== session.remoteId) {
+                return;
+            }
+
+            const { senderReadyToken, recipientReadyToken, ...payload } =
+                signal.payload;
+
+            if ((senderReadyToken && senderReadyToken !== session.remoteToken) ||
+                (recipientReadyToken && recipientReadyToken !== session.token)) {
+                return;
+            }
+
+            if (signal.type === "ICE_CANDIDATE") {
+                if (!peer.remoteDescription) {
+                    if (session.pendingIce.length < 256) {
+                        session.pendingIce.push(payload);
+                    }
+                    console.log("Remote ICE candidate queued");
+                } else {
+                    try {
+                        await peer.addIceCandidate(payload);
+                    } catch (error) {
+                        console.warn("Unable to add remote ICE candidate:", error);
+                    }
+                }
+                return;
+            }
+
+            if (signal.type === "OFFER") {
+                if (session.remoteId >= session.localId ||
+                    payload.type !== "offer" ||
+                    peer.signalingState !== "stable" || peer.remoteDescription) {
+                    return;
+                }
+
+                await peer.setRemoteDescription(payload);
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                await flushIce(session, peer);
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                const answer = await peer.createAnswer();
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                await peer.setLocalDescription(answer);
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                if (sendPeerSignal(session, "ANSWER", {
+                    type: peer.localDescription.type,
+                    sdp: peer.localDescription.sdp
+                })) {
+                    setPeerStatus("connecting");
+                    console.log("WebRTC ANSWER sent");
+                }
+                return;
+            }
+
+            if (signal.type === "ANSWER" &&
+                session.localId < session.remoteId &&
+                payload.type === "answer" &&
+                peer.signalingState === "have-local-offer") {
+                await peer.setRemoteDescription(payload);
+                if (!isCurrent(session) || session.peer !== peer) {
+                    return;
+                }
+
+                await flushIce(session, peer);
+                console.log("Remote ANSWER set successfully");
+            }
+        };
+
+        const drainPendingSignals = async (session) => {
+            if (session.localId === null || session.remoteId === null) {
+                return;
+            }
+
+            const queued = session.pendingSignals;
+            session.pendingSignals = [];
+
+            for (const signal of queued) {
+                if (!isCurrent(session)) {
+                    return;
+                }
+                if (signal.senderId !== session.remoteId) {
+                    continue;
+                }
+
+                const token = signal.payload.senderReadyToken;
+                if (token && token !== session.remoteToken) {
+                    // The new partner READY might arrive after its ICE/OFFER.
+                    if (!session.retiredTokens.has(token)) {
+                        session.pendingSignals.push(signal);
+                    }
+                    continue;
+                }
+
+                try {
+                    await processPeerSignal(session, signal);
+                } catch (error) {
+                    console.error("WebRTC queued signal failed:", signal.type, error);
+                }
+            }
+        };
+
+        const receiveSignal = async (session, rawMessage) => {
+            if (!isCurrent(session)) {
+                return;
+            }
+
+            const signal = JSON.parse(rawMessage.body);
+            const senderId = Number(signal.senderId);
+
+            if (!Number.isSafeInteger(senderId) || senderId <= 0 ||
+                typeof signal.data !== "string") {
+                return;
+            }
+
+            if (signal.type === "READY") {
+                const token = signal.data;
+                if (!token) {
+                    return;
+                }
+
+                if (token === session.token) {
+                    session.localId = senderId;
+                    console.log("Local WebRTC user ID:", senderId);
+
+                    // A second tab of the same user cannot be a distinct peer.
+                    if (session.remoteId === senderId) {
+                        session.remoteId = null;
+                        session.remoteToken = null;
+                        session.pendingSignals = [];
+                    }
+                } else {
+                    if (senderId === session.localId ||
+                        session.retiredTokens.has(token)) {
+                        return;
+                    }
+
+                    // This meeting view supports one remote participant.
+                    if (session.remoteId !== null &&
+                        session.remoteId !== senderId) {
+                        return;
+                    }
+
+                    if (session.remoteToken !== token) {
+                        if (session.remoteToken !== null) {
+                            session.retiredTokens.add(session.remoteToken);
+                            setupPeer(session);
+                            setPeerStatus("waiting");
+                            console.log("Remote participant rejoined; peer recreated");
+                        }
+
+                        session.remoteId = senderId;
+                        session.remoteToken = token;
+                        console.log("Remote WebRTC user ID:", senderId);
+                        // Reply once to the new participant after our PC is ready.
+                        // Periodic READY retries cover missed initial broadcasts.
+                        sendReady(session);
+                    }
+                }
+
+                await drainPendingSignals(session);
+                await maybeCreateOffer(session);
+                return;
+            }
+
+            if (!["OFFER", "ANSWER", "ICE_CANDIDATE"].includes(signal.type) ||
+                senderId === session.localId) {
+                return;
+            }
+
+            const payload = JSON.parse(signal.data);
+            if (!payload || typeof payload !== "object" ||
+                Array.isArray(payload)) {
+                return;
+            }
+
+            if (payload.senderReadyToken === session.token ||
+                (payload.recipientReadyToken &&
+                    payload.recipientReadyToken !== session.token) ||
+                session.retiredTokens.has(payload.senderReadyToken) ||
+                (session.remoteId !== null && senderId !== session.remoteId)) {
+                return;
+            }
+
+            const incoming = { type: signal.type, senderId, payload };
+
+            // Do not discard early OFFER/ICE while READY echoes are in flight.
+            if (session.localId === null || session.remoteId === null ||
+                (payload.senderReadyToken &&
+                    payload.senderReadyToken !== session.remoteToken)) {
+                if (session.pendingSignals.length < 256) {
+                    session.pendingSignals.push(incoming);
+                }
+                return;
+            }
+
+            await processPeerSignal(session, incoming);
+        };
+
+        // STOMP callbacks are asynchronous. Serialization prevents overlapping
+        // setRemoteDescription/createAnswer/addIceCandidate operations.
+        const enqueue = (session, work) => {
+            session.queue = session.queue.then(async () => {
+                if (isCurrent(session)) {
+                    await work();
+                }
+            }).catch((error) => {
+                if (isCurrent(session)) {
+                    console.error("Error processing WebRTC signal:", error);
+                }
+            });
+        };
+
+        const start = async () => {
+            try {
+                setWebRTCSocketConnected(false);
+                setPeerStatus("connecting");
+                setRemotePlaybackBlocked(false);
+
+                const token = localStorage.getItem("token");
+                if (!token) {
+                    throw new Error("Please log in again before joining a meeting.");
+                }
+
+                if (!navigator.mediaDevices?.getUserMedia) {
+                    throw new Error("Camera and microphone require localhost or HTTPS.");
+                }
+
+                const acquiredStream = await navigator.mediaDevices.getUserMedia({
+                    video: true,
+                    audio: true
+                });
+
+                if (disposed) {
+                    acquiredStream.getTracks().forEach((track) => track.stop());
+                    return;
+                }
+
+                stream = acquiredStream;
+
+                if (localVideoRef.current) {
+                    localVideoRef.current.srcObject = stream;
+                }
+                console.log("Local camera and microphone started");
+
+                client = createWebRTCSocket(token);
+
+                client.onConnect = () => {
+                    if (disposed) {
+                        return;
+                    }
+
+                    closeConnection();
+
+                    const session = {
+                        token: createReadyToken(),
+                        localId: null,
+                        remoteId: null,
+                        remoteToken: null,
+                        retiredTokens: new Set(),
+                        peer: null,
+                        pendingSignals: [],
+                        pendingIce: [],
+                        offerSent: false,
+                        queue: Promise.resolve(),
+                        readyTimer: null
+                    };
+                    connection = session;
+
+                    try {
+                        // Prepare media and handlers BEFORE announcing READY.
+                        setupPeer(session);
+                        client.subscribe(topic, (message) => {
+                            enqueue(session, () => receiveSignal(session, message));
+                        });
+                        setWebRTCSocketConnected(true);
+                        setPeerStatus("waiting");
+                        console.log("Subscribed to WebRTC meeting:", activeMeetingId);
+
+                        sendReady(session);
+
+                        // A single retry loop handles late subscription
+                        // registration or missed READY. Stop sending on success.
+                        session.readyTimer = setInterval(() => {
+                            if (!isCurrent(session) ||
+                                session.peer?.connectionState === "connected") {
+                                return;
+                            }
+
+                            enqueue(session, async () => {
+                                sendReady(session);
+                                await maybeCreateOffer(session);
+                            });
+                        }, 1500);
+                    } catch (error) {
+                        closeConnection();
+                        setWebRTCSocketConnected(false);
+                        setPeerStatus("failed");
+                        console.error("WebRTC setup failed:", error);
+                    }
+                };
+
+                client.onWebSocketClose = () => {
+                    if (disposed) {
+                        return;
+                    }
+
+                    closeConnection();
+                    setWebRTCSocketConnected(false);
+                    setPeerStatus("disconnected");
+                    console.log("WebRTC WebSocket disconnected");
+                };
+
+                client.onStompError = (frame) => {
+                    if (!disposed) {
+                        console.error("WebRTC STOMP error:", frame.headers["message"]);
+                    }
+                };
+
+                client.onWebSocketError = (error) => {
+                    if (!disposed) {
+                        console.error("WebRTC WebSocket error:", error);
+                    }
+                };
+
+                client.activate();
+            } catch (error) {
+                if (!disposed) {
+                    console.error("Meeting startup failed:", error);
+                    setError(
+                        error.name === "NotAllowedError" ||
+                        error.name === "NotFoundError" ||
+                        error.name === "NotReadableError"
+                            ? "Unable to access camera or microphone. Check permissions and device availability."
+                            : error.message || "Unable to start the video meeting."
+                    );
+                    setInMeeting(false);
+                    setActiveMeetingId(null);
+                }
+            }
+        };
+
+        start();
 
         return () => {
-            if (
-                maybeCreateOfferRef.current ===
-                createOffer
-            ) {
-                maybeCreateOfferRef.current =
-                    null;
+            disposed = true;
+            closeConnection();
+
+            if (client) {
+                // STOMP deactivation also removes its active subscription.
+                Promise.resolve(client.deactivate()).catch((error) => {
+                    console.warn("WebRTC socket cleanup failed:", error);
+                });
             }
 
-            peerConnection.close();
+            if (stream) {
+                stream.getTracks().forEach((track) => track.stop());
+            }
 
-            peerConnectionRef.current =
-                null;
-
-            localUserIdRef.current =
-                null;
-
-            remoteUserIdRef.current =
-                null;
-
-            offerCreatedRef.current =
-                false;
-
-            sentIceCandidatesRef.current.clear();
-
-            pendingIceCandidatesRef.current =
-                [];
-
-            console.log(
-                "WebRTC peer connection closed"
-            );
+            if (localVideoRef.current) {
+                localVideoRef.current.srcObject = null;
+            }
+            clearRemoteVideo();
         };
-    }, [
-        inMeeting,
-        localStream,
-        webRTCSocketConnected,
-        projectId,
-        selectedMeetingId
-    ]);
+    }, [inMeeting, activeMeetingId, projectId]);
 
     /*
      * ============================
@@ -1053,7 +774,11 @@ function Meetings({ projectId }) {
                     `/api/projects/${projectId}/meetings`
                 );
 
+            if (!Array.isArray(data)) {
+                throw new Error("Invalid meetings response.");
+            }
             setMeetings(data);
+            setMeetingsLoadStatus("loaded");
         } catch (error) {
             setError(error.message);
         }
@@ -1093,7 +818,11 @@ function Meetings({ projectId }) {
                     `/api/projects/${projectId}/meetings`
                 );
 
+            if (!Array.isArray(data)) {
+                throw new Error("Invalid meetings response.");
+            }
             setMeetings(data);
+            setMeetingsLoadStatus("loaded");
         } catch (error) {
             setError(error.message);
         }
@@ -1116,12 +845,20 @@ function Meetings({ projectId }) {
                 }
             );
 
+            if (activeMeetingId === meetingId && inMeeting) {
+                handleLeaveMeeting();
+            }
+
             const data =
                 await apiRequest(
                     `/api/projects/${projectId}/meetings`
                 );
 
+            if (!Array.isArray(data)) {
+                throw new Error("Invalid meetings response.");
+            }
             setMeetings(data);
+            setMeetingsLoadStatus("loaded");
         } catch (error) {
             setError(error.message);
         }
@@ -1149,7 +886,11 @@ function Meetings({ projectId }) {
                     `/api/projects/${projectId}/meetings`
                 );
 
+            if (!Array.isArray(data)) {
+                throw new Error("Invalid meetings response.");
+            }
             setMeetings(data);
+            setMeetingsLoadStatus("loaded");
         } catch (error) {
             setError(error.message);
         }
@@ -1162,78 +903,28 @@ function Meetings({ projectId }) {
      */
 
     const handleLeaveMeeting = () => {
-        if (localStream) {
-            localStream
-                .getTracks()
-                .forEach((track) => {
-                    track.stop();
-                });
-        }
-
-        if (peerConnectionRef.current) {
-            peerConnectionRef.current.close();
-
-            peerConnectionRef.current =
-                null;
-        }
-
-        if (webRTCSocketRef.current) {
-            webRTCSocketRef.current.deactivate();
-
-            webRTCSocketRef.current =
-                null;
-        }
-
-        const remoteVideo =
-            document.getElementById(
-                "remoteVideo"
-            );
-
-        if (remoteVideo) {
-            remoteVideo.srcObject = null;
-        }
-
-        const localVideo =
-            localVideoRef.current;
-
-        if (localVideo) {
-            localVideo.srcObject = null;
-        }
-
-        maybeCreateOfferRef.current =
-            null;
-
-        readyTokenRef.current =
-            null;
-
-        localUserIdRef.current =
-            null;
-
-        remoteUserIdRef.current =
-            null;
-
-        offerCreatedRef.current =
-            false;
-
-        readySentRef.current =
-            false;
-
-        sentIceCandidatesRef.current.clear();
-
-        pendingIceCandidatesRef.current =
-            [];
-
-        setWebRTCSocketConnected(
-            false
-        );
-
-        setLocalStream(null);
+        // Leaving the call must not erase the URL-selected meeting.
         setInMeeting(false);
-        setSelectedMeetingId(null);
+        setActiveMeetingId(null);
+        setWebRTCSocketConnected(false);
+        setPeerStatus("waiting");
+        setRemotePlaybackBlocked(false);
+        console.log("Left WebRTC meeting");
+    };
 
-        console.log(
-            "Left WebRTC meeting"
-        );
+    const handlePlayRemoteVideo = async () => {
+        const video = remoteVideoRef.current;
+        if (!video) {
+            return;
+        }
+
+        try {
+            await video.play();
+            setRemotePlaybackBlocked(false);
+        } catch (error) {
+            console.warn("Unable to play remote video:", error);
+            setRemotePlaybackBlocked(true);
+        }
     };
 
     /*
@@ -1242,7 +933,7 @@ function Meetings({ projectId }) {
      * ============================
      */
 
-    if (error) {
+    if (error && !inMeeting) {
         return (
             <div
                 style={{
@@ -1308,6 +999,13 @@ function Meetings({ projectId }) {
                     Create, manage, and join project video meetings.
                 </p>
             </div>
+
+            {error && inMeeting && (
+                <p role="alert" style={{ color: "#b91c1c" }}>
+                    {error}{" "}
+                    <button onClick={() => setError("")}>Dismiss</button>
+                </p>
+            )}
 
             {/* Create Meeting */}
             <div
@@ -1430,7 +1128,38 @@ function Meetings({ projectId }) {
                     Meetings
                 </h3>
 
-                {meetings.length === 0 ? (
+                {invalidMeetingId && (
+                    <p role="alert" style={{ color: "#b45309" }}>
+                        Invalid meeting ID in the URL. Select an available meeting.
+                    </p>
+                )}
+
+                {unavailableMeeting && (
+                    <p role="alert" style={{ color: "#b45309" }}>
+                        The selected meeting is unavailable in this project.
+                        Select another meeting to continue.
+                    </p>
+                )}
+
+                {hasMeetingParam && (
+                    <button
+                        type="button"
+                        onClick={handleClearMeetingSelection}
+                        style={{
+                            padding: "7px 12px",
+                            marginBottom: "12px",
+                            cursor: "pointer"
+                        }}
+                    >
+                        Clear Meeting Selection
+                    </button>
+                )}
+
+                {meetingsLoadStatus === "loading" ? (
+                    <p role="status">Loading meetings...</p>
+                ) : meetingsLoadStatus === "error" ? (
+                    <p role="alert">Meetings could not be loaded. Refresh to try again.</p>
+                ) : meetings.length === 0 ? (
                     <div
                         style={{
                             padding: "20px",
@@ -1450,7 +1179,9 @@ function Meetings({ projectId }) {
                             style={{
                                 padding: "20px",
                                 marginBottom: "16px",
-                                border: "1px solid #ccc",
+                                border: selectedMeeting?.id === meeting.id
+                                    ? "2px solid #2563eb"
+                                    : "1px solid #ccc",
                                 borderRadius: "8px",
                                 backgroundColor: "#fff"
                             }}
@@ -1472,6 +1203,17 @@ function Meetings({ projectId }) {
                                     >
                                         {meeting.title}
                                     </h3>
+
+                                    {selectedMeeting?.id === meeting.id && (
+                                        <p style={{
+                                            margin: "0 0 8px",
+                                            color: "#1d4ed8",
+                                            fontSize: "13px",
+                                            fontWeight: "bold"
+                                        }}>
+                                            Selected Meeting
+                                        </p>
+                                    )}
 
                                     <p
                                         style={{
@@ -1531,6 +1273,23 @@ function Meetings({ projectId }) {
                                     gap: "8px"
                                 }}
                             >
+                                <button
+                                    type="button"
+                                    onClick={() => handleSelectMeeting(meeting.id)}
+                                    disabled={selectedMeeting?.id === meeting.id}
+                                    aria-pressed={selectedMeeting?.id === meeting.id}
+                                    style={{
+                                        padding: "8px 14px",
+                                        cursor: selectedMeeting?.id === meeting.id
+                                            ? "default"
+                                            : "pointer"
+                                    }}
+                                >
+                                    {selectedMeeting?.id === meeting.id
+                                        ? "Selected"
+                                        : "Select Meeting"}
+                                </button>
+
                                 {meeting.status === "SCHEDULED" && (
                                     <button
                                         onClick={() =>
@@ -1581,12 +1340,8 @@ function Meetings({ projectId }) {
 
                                 {meeting.status === "LIVE" && (
                                     <button
-                                        onClick={() => {
-                                            setSelectedMeetingId(
-                                                meeting.id
-                                            );
-                                            setInMeeting(true);
-                                        }}
+                                        disabled={inMeeting}
+                                        onClick={() => handleJoinMeeting(meeting)}
                                         style={{
                                             padding: "8px 14px",
                                             cursor: "pointer"
@@ -1599,7 +1354,7 @@ function Meetings({ projectId }) {
 
                             {/* Video Meeting */}
                             {inMeeting &&
-                                selectedMeetingId ===
+                                activeMeetingId ===
                                 meeting.id && (
                                     <div
                                         style={{
@@ -1640,7 +1395,7 @@ function Meetings({ projectId }) {
                                                 >
                                                     Meeting ID:{" "}
                                                     {
-                                                        selectedMeetingId
+                                                        activeMeetingId
                                                     }
                                                 </p>
                                             </div>
@@ -1651,9 +1406,21 @@ function Meetings({ projectId }) {
                                                         "13px"
                                                 }}
                                             >
-                                            {webRTCSocketConnected
-                                                ? "● Connected"
-                                                : "○ Connecting..."}
+                                            {!webRTCSocketConnected
+                                                ? (peerStatus === "disconnected"
+                                                    ? "○ Signaling disconnected"
+                                                    : peerStatus === "failed"
+                                                        ? "○ Connection setup failed"
+                                                        : "○ Connecting...")
+                                                : peerStatus === "connected"
+                                                    ? "● Connected"
+                                                    : peerStatus === "failed"
+                                                        ? "○ Video connection failed"
+                                                        : peerStatus === "disconnected"
+                                                            ? "○ Video disconnected"
+                                                            : peerStatus === "waiting"
+                                                                ? "○ Waiting for participant"
+                                                                : "○ Connecting video..."}
                                         </span>
                                         </div>
 
@@ -1721,6 +1488,7 @@ function Meetings({ projectId }) {
 
                                                 <video
                                                     id="remoteVideo"
+                                                    ref={remoteVideoRef}
                                                     autoPlay
                                                     playsInline
                                                     style={{
@@ -1739,6 +1507,18 @@ function Meetings({ projectId }) {
                                                             "1px solid #ccc"
                                                     }}
                                                 />
+                                                {remotePlaybackBlocked && (
+                                                    <button
+                                                        onClick={handlePlayRemoteVideo}
+                                                        style={{
+                                                            marginTop: "8px",
+                                                            padding: "8px 14px",
+                                                            cursor: "pointer"
+                                                        }}
+                                                    >
+                                                        Play remote video and audio
+                                                    </button>
+                                                )}
                                             </div>
                                         </div>
 

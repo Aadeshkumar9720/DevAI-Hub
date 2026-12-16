@@ -1,3 +1,12 @@
+import {
+    useNavigate,
+    useLocation,
+    matchPath
+} from "react-router-dom";
+import {
+    getProjectSection,
+    getProjectSectionPath
+} from "../routes/projectRoutes";
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api/api";
 import { createNotificationSocket } from "../api/notificationSocket";
@@ -19,21 +28,43 @@ import AIProjectManager from "./AIProjectManager";
 import AIMeetingAssistant from "./AIMeetingAssistant";
 import KnowledgeBase from "./KnowledgeBase";
 
+
 function Dashboard({ onLogout }) {
-    const [selectedProjectId, setSelectedProjectId] =
-        useState(null);
 
-    const [activeSection, setActiveSection] =
-        useState("Overview");
 
-    const [showProfile, setShowProfile] =
-        useState(false);
 
-    const [showSearch, setShowSearch] =
-        useState(false);
+    const navigate = useNavigate();
+    const location = useLocation();
+    const projectMatch = matchPath(
+        "/projects/:projectId/*",
+        location.pathname
+    );
 
-    const [showAI, setShowAI] =
-        useState(false);
+    const rawProjectId = projectMatch?.params?.projectId;
+
+    const parsedProjectId =
+        rawProjectId && /^[1-9]\d*$/.test(rawProjectId)
+            ? Number(rawProjectId)
+            : null;
+
+    const selectedProjectId =
+        Number.isSafeInteger(parsedProjectId)
+            ? parsedProjectId
+            : null;
+    const sectionSlug =
+        projectMatch?.params?.["*"]
+            ?.split("/")[0] || "overview";
+
+    const activeSection =
+        getProjectSection(sectionSlug);
+    const showProfile =
+        location.pathname === "/profile";
+
+    const showSearch =
+        location.pathname === "/search";
+
+    const showAI =
+        location.pathname === "/ai-assistant";
 
     const [notifications, setNotifications] =
         useState([]);
@@ -58,6 +89,7 @@ function Dashboard({ onLogout }) {
 
     useEffect(() => {
         let client = null;
+
 
         const connectNotifications = async () => {
             try {
@@ -150,44 +182,52 @@ function Dashboard({ onLogout }) {
     }, []);
 
     const handleOpenProfile = () => {
-        setShowProfile(true);
-        setShowSearch(false);
-        setSelectedProjectId(null);
-        setActiveSection("Overview");
+        navigate("/profile");
     };
 
     const handleOpenSearch = () => {
-        setShowSearch(true);
-        setShowProfile(false);
-        setSelectedProjectId(null);
-        setActiveSection("Overview");
+        navigate("/search");
     };
 
     const handleBackToDashboard = () => {
-        setShowProfile(false);
-        setShowSearch(false);
-        setShowAI(false);
+        navigate("/dashboard");
     };
+
     const handleProjectSelect = (projectId) => {
-        setShowSearch(false);
-        setShowProfile(false);
-        setSelectedProjectId(projectId);
-        setActiveSection("Overview");
+
+        const path = getProjectSectionPath(
+            projectId,
+            "Overview"
+        );
+
+        if (path) {
+            navigate(path);
+        }
     };
 
     const handleBackToProjects = () => {
-        setSelectedProjectId(null);
-        setActiveSection("Overview");
+        navigate("/projects");
     };
 
     const handleOpenAI = () => {
-        setShowAI(true);
-        setShowProfile(false);
-        setShowSearch(false);
-        setSelectedProjectId(null);
-        setActiveSection("Overview");
+        navigate("/ai-assistant");
     };
 
+    const handleSectionChange = (sectionName) => {
+
+        if (!selectedProjectId) {
+            return;
+        }
+
+        const path = getProjectSectionPath(
+            selectedProjectId,
+            sectionName
+        );
+
+        if (path && path !== location.pathname) {
+            navigate(path);
+        }
+    };
     return (
         <div
             style={{
@@ -504,7 +544,7 @@ function Dashboard({ onLogout }) {
                                 }}
                             >
                                 <button
-                                    onClick={() => setShowAI(false)}
+                                    onClick={handleBackToDashboard}
                                     style={{
                                         padding: "8px 14px",
                                         cursor: "pointer"
@@ -653,8 +693,9 @@ function Dashboard({ onLogout }) {
                 {/* Project Workspace */}
                 {!showProfile &&
                     !showSearch &&
+                    !showAI &&
                     selectedProjectId && (
-                        <section>
+                        <section key={selectedProjectId}>
                             <div
                                 style={{
                                     marginBottom: "20px",
@@ -719,12 +760,8 @@ function Dashboard({ onLogout }) {
                                 }}
                             >
                                 <ProjectNavigation
-                                    activeSection={
-                                        activeSection
-                                    }
-                                    setActiveSection={
-                                        setActiveSection
-                                    }
+                                    activeSection={activeSection}
+                                    setActiveSection={handleSectionChange}
                                 />
                             </div>
 
@@ -739,6 +776,25 @@ function Dashboard({ onLogout }) {
                                         "#ffffff"
                                 }}
                             >
+                                {!activeSection && (
+                                    <div style={{ padding: "20px" }}>
+
+                                        <h2>Project section not found</h2>
+
+                                        <p>
+                                            The requested project section does not exist.
+                                        </p>
+
+                                        <button
+                                            onClick={() =>
+                                                handleSectionChange("Overview")
+                                            }
+                                        >
+                                            Back to Overview
+                                        </button>
+
+                                    </div>
+                                )}
                                 {activeSection ===
                                     "Overview" && (
                                         <ProjectDashboard
